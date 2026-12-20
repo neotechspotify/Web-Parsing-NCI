@@ -52,6 +52,7 @@ import { LogEvent, ProcessResult } from './types';
 import AalPivotVisualizer from './components/AalPivotVisualizer';
 import { MedikaPivotVisualizer } from './components/MedikaPivotVisualizer';
 import RepositoryTab from './components/RepositoryTab';
+import { processAalClientSide } from './utils/aalProcessor';
 
 async function extractOffensesFromXml(file: File): Promise<any[]> {
   const text = await file.text();
@@ -103,9 +104,11 @@ async function extractOffensesFromXml(file: File): Promise<any[]> {
   });
 }
 
-export const downloadSingleFile = (fileObj: { name: string; content?: string; base64?: string; type?: string; downloadUrl?: string }) => {
+export const downloadSingleFile = (fileObj: { name: string; content?: string; base64?: string; blob?: Blob; type?: string; downloadUrl?: string }) => {
   let blob: Blob;
-  if (fileObj.base64) {
+  if (fileObj.blob) {
+    blob = fileObj.blob;
+  } else if (fileObj.base64) {
     const binaryString = window.atob(fileObj.base64);
     const len = binaryString.length;
     const bytes = new Uint8Array(len);
@@ -600,6 +603,32 @@ function ProcessorTab({ instansiList, onProcessComplete }: { instansiList: strin
     setProcessing(true);
     setResult(null);
 
+    // Process AAL CSV files directly in the browser to bypass Vercel's 4.5 MB Serverless payload limit
+    if (instansi.toLowerCase() === 'aal' && (file || pasteText.trim())) {
+      try {
+        const clientResult = await processAalClientSide({
+          file,
+          pasteText,
+          instansi,
+          shift,
+        });
+        setResult(clientResult);
+        onProcessComplete();
+      } catch (e: any) {
+        setResult({
+          success: false,
+          message: `Gagal memproses CSV AAL di browser: ${e.message || e}`,
+          instansi,
+          shift,
+          processLog: [`💥 Client-side AAL Processing Error: ${e.message || e}`],
+          resultFiles: [],
+        });
+      } finally {
+        setProcessing(false);
+      }
+      return;
+    }
+
     const formData = new FormData();
     formData.append('instansi', instansi);
     formData.append('shift', shift);
@@ -789,7 +818,7 @@ function ProcessorTab({ instansiList, onProcessComplete }: { instansiList: strin
                 <div>
                   <p className="text-[11px] font-semibold text-slate-200">Drag & drop file or click to browse</p>
                   <p className="text-[9px] text-slate-500 mt-0.5">
-                    {instansi === 'aal' ? 'Botnet CSV file (.csv) (Max 50MB)' : 'TSV raw .txt or OffenseForm .xml (Max 50MB)'}
+                    {instansi === 'aal' ? 'Botnet / DGA CSV file (.csv) — diproses lokal di browser (tanpa batas 4.5 MB)' : 'TSV raw .txt or OffenseForm .xml (Max 50MB)'}
                   </p>
                 </div>
               </div>

@@ -45,9 +45,10 @@ export interface ProcessResult {
     name: string;
     path: string;
     downloadUrl: string;
-    type: 'excel' | 'text' | 'wa';
+    type: 'excel' | 'text' | 'wa' | 'pivot';
     content?: string;
     base64?: string;
+    blob?: Blob;
   }[];
   aalPivotData?: {
     ip: string;
@@ -55,6 +56,7 @@ export interface ProcessResult {
     domains: { domain: string; count: number }[];
   }[];
   aalRawData?: any[];
+  isDga?: boolean;
   medikaPivotData?: {
     rows: { ip: string; count: number }[];
     grandTotal: number;
