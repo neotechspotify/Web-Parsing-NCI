@@ -3119,16 +3119,95 @@ app.post('/api/generate-vuln-narrative', async (req, res) => {
     return res.status(400).json({ success: false, error: 'GEMINI_API_KEY is not configured.' });
   }
 
-  const { appName, targetUrl, docNumber, date, tlp, instansi, vulnerabilities } = req.body || {};
+  const { appName, targetUrl, docNumber, date, tlp, instansi, reportSource, vulnerabilities } = req.body || {};
   if (!vulnerabilities || !Array.isArray(vulnerabilities) || vulnerabilities.length === 0) {
     return res.status(400).json({ success: false, error: 'Daftar kerentanan tidak boleh kosong.' });
   }
 
+  const cleanTargetUrl = (targetUrl || 'target.kemkes.go.id').replace(/[()]/g, '').trim();
+  const displayAppName = appName ? (String(appName).startsWith('Aplikasi ') ? appName : `Aplikasi ${appName}`) : 'Aplikasi Target';
+
+  const isGenericCaption = (cap: string): boolean => {
+    const trimmed = (cap || '').trim();
+    if (!trimmed) return true;
+    return /^(?:gambar\s+\d+\.\d+(?:\.\d+)?\s*)?(?:screenshot\s+poc|tampilan\s+(?:pengujian\s+temuan|bukti\s+pengujian|temuan\s+poc)|bukti\s+pengujian)?(?:\s|$)/i.test(trimmed) &&
+      (
+        /^gambar\s+\d+\.\d+(?:\.\d+)?\.?$/i.test(trimmed) ||
+        /tampilan\s+(?:pengujian\s+temuan|bukti\s+pengujian|temuan\s+poc)/i.test(trimmed) ||
+        /^screenshot\s+poc$/i.test(trimmed)
+      );
+  };
+
+  const buildSmartCaption = (v: any, subNum: string, imgIdx: number): string => {
+    const figLabel = `Gambar ${subNum}.${imgIdx + 1}`;
+    const rawName = (v?.name || '').trim();
+    const lowerName = rawName.toLowerCase();
+    const cleanPath = (v?.path || '/').trim();
+    const shortPath = cleanPath && cleanPath !== '/' ? ` pada ${cleanPath.length > 35 ? cleanPath.split('/').filter(Boolean).pop() || cleanPath : cleanPath}` : '';
+
+    if (lowerName.includes('directory listing') || lowerName.includes('indexing')) {
+      return imgIdx === 0
+        ? `${figLabel} Tampilan indeks direktori terbuka${shortPath || ' pada web server'}.`
+        : `${figLabel} Tampilan daftar berkas internal yang dapat diakses secara publik.`;
+    }
+    if (lowerName.includes('error') && (lowerName.includes('sql') || lowerName.includes('database') || lowerName.includes('db'))) {
+      return `${figLabel} Tampilan Error Database${shortPath || ' pada aplikasi'}.`;
+    }
+    if (lowerName.includes('error') || lowerName.includes('verbose') || lowerName.includes('stack trace')) {
+      return imgIdx === 0
+        ? `${figLabel} Tampilan pesan error teknis yang terekspos pada aplikasi.`
+        : `${figLabel} Tampilan detail error database dan struktur path server.`;
+    }
+    if (lowerName.includes('sql') || lowerName.includes('injection')) {
+      if (lowerName.includes('bypass') || lowerName.includes('auth') || lowerName.includes('login')) {
+        return imgIdx === 0
+          ? `${figLabel} Tampilan percobaan autentikasi dengan payload SQL Injection.`
+          : `${figLabel} Tampilan akses halaman utama setelah bypass autentikasi.`;
+      }
+      return imgIdx === 0
+        ? `${figLabel} Tampilan hasil identifikasi kerentanan SQL Injection${shortPath}.`
+        : `${figLabel} Tampilan respons basis data akibat manipulasi parameter SQL.`;
+    }
+    if (lowerName.includes('xss') || lowerName.includes('cross-site')) {
+      return imgIdx === 0
+        ? `${figLabel} Tampilan penyisipan payload skrip XSS${shortPath}.`
+        : `${figLabel} Tampilan eksekusi skrip JavaScript pada peramban.`;
+    }
+    if (lowerName.includes('source code') || lowerName.includes('github') || lowerName.includes('repository')) {
+      return imgIdx === 0
+        ? `${figLabel} Tampilan repositori GitHub yang dapat diakses secara publik.`
+        : `${figLabel} Tampilan berkas kode sumber yang memuat informasi sensitif.`;
+    }
+    if (lowerName.includes('cookie')) {
+      return `${figLabel} Tampilan konfigurasi atribut cookie sesi pada peramban.`;
+    }
+    if (lowerName.includes('idor') || lowerName.includes('access control')) {
+      return imgIdx === 0
+        ? `${figLabel} Tampilan permintaan akses menggunakan parameter objek${shortPath}.`
+        : `${figLabel} Tampilan data pengguna lain yang berhasil diakses tanpa otorisasi.`;
+    }
+    if (lowerName.includes('html injection')) {
+      return `${figLabel} Tampilan elemen HTML yang ter-render pada halaman aplikasi.`;
+    }
+    if (lowerName.includes('password') || lowerName.includes('brute')) {
+      return imgIdx === 0
+        ? `${figLabel} Tampilan halaman autentikasi dengan kebijakan kata sandi lemah.`
+        : `${figLabel} Tampilan keberhasilan login tanpa pembatasan percobaan.`;
+    }
+    if (lowerName.includes('sensitive') || lowerName.includes('exposure') || lowerName.includes('disclosure')) {
+      return `${figLabel} Tampilan data sensitif yang terekspos pada respons aplikasi.`;
+    }
+    return `${figLabel} Tampilan respons aplikasi yang menunjukkan celah ${rawName || 'keamanan'}${shortPath}.`;
+  };
+
   const vulnListPrompt = vulnerabilities.map((v: any, i: number) => {
     const imgList = Array.isArray(v.images) && v.images.length > 0
-      ? v.images.map((img: any, imgIdx: number) => `   - Gambar 3.${i + 1}.${imgIdx + 1}: ${img.caption || 'Screenshot PoC'}`).join('\n')
+      ? v.images.map((img: any, imgIdx: number) => {
+          const cap = img.caption && !isGenericCaption(img.caption) ? img.caption : 'Analisis langsung isi visual screenshot ini untuk membuat caption spesifik';
+          return `   - Gambar 3.${i + 1}.${imgIdx + 1}: ${cap}`;
+        }).join('\n')
       : (Array.isArray(v.imageCaptions) && v.imageCaptions.length > 0
-        ? v.imageCaptions.map((c: string) => `   - ${c}`).join('\n')
+        ? v.imageCaptions.map((c: string, imgIdx: number) => `   - ${c && !isGenericCaption(c) ? c : `Gambar 3.${i + 1}.${imgIdx + 1}: Analisis sesuai isi temuan`}`).join('\n')
         : '   (Belum ada screenshot)');
     const note = v.notes ? `   Catatan Penguji: ${v.notes}` : '';
     return `${i + 1}. ${v.name}
@@ -3141,41 +3220,64 @@ ${note}`;
   }).join('\n\n');
 
   const promptText = `Anda adalah Senior Cyber Security Analyst / Konsultan CSIRT Kementerian Kesehatan Indonesia.
-Tugas Anda adalah membuat narasi resmi "Notifikasi Kerentanan Aplikasi" dalam Bahasa Indonesia baku, formal, dan teknis berstandar BSSN / CSIRT Kemenkes.
+Tugas Anda adalah membuat narasi resmi "Notifikasi Kerentanan" dalam Bahasa Indonesia baku, formal, dan teknis mengikuti PERSIS gaya penulisan dokumen acuan resmi Kemenkes CSIRT (contoh: Aplikasi Sirs).
 
 Informasi Laporan:
-- Nomor Dokumen: ${docNumber || '58A.NR.092026'}
-- Aplikasi Target: ${appName || 'Aplikasi Target'} (${targetUrl || 'target.kemkes.go.id'})
+- Nomor Dokumen: ${docNumber || '86A.NR.122026'}
+- Aplikasi Target: ${displayAppName} (${cleanTargetUrl})
 - Tanggal: ${date || '24 September 2026'}
 - Klasifikasi: ${tlp || 'TLP : AMBER'}
 - Instansi: ${instansi || 'Tim Tanggap Insiden Siber (CSIRT) dan Pelindungan Data Pribadi (PDP) - Kementerian Kesehatan'}
+- Sumber Laporan: ${reportSource || 'Berasal dari informasi kerentanan yang diterima melalui email Kemenkes CSIRT (csirt@kemkes.go.id)'}
 
 Daftar Temuan Kerentanan:
 ${vulnListPrompt}
 
-=======================================================
-PANDUAN UTAMA PENULISAN DESKRIPSI GAMBAR (pocNarrative):
-=======================================================
-PENTING: Pengguna MEMBUTUHKAN deskripsi langkah pengujian (pocNarrative) yang SANGAT DETAIL, MENDALAM, DAN SECARA EKSPLISIT MENGURAIKAN ELEMEN-ELEMEN YANG BENAR-BENAR TAMPAK DI GAMBAR SCREENSHOT.
-JANGAN membuat deskripsi singkat, umum, atau generik!
+LARANGAN KERAS:
+- DILARANG menggunakan tag HTML apa pun seperti <br>, <br/>, <p>, <b>, atau <strong>. Untuk memisahkan paragraf gunakan newline biasa "\\n\\n".
+- DILARANG menulis format label kaku seperti "(Severity: ..., Path: ..., Akar Masalah: ..., Dampak: ..., Rekomendasi: ...)".
 
-CONTOH KEDALAMAN DAN FORMAT NARASI DETAIL YANG WAJIB ANDA IKUTI:
-"Pada Gambar 3.1.1, dilakukan pengujian terhadap mekanisme autentikasi pada halaman login pendaftaran.labkesmas-makassar.go.id dengan memasukkan input yang mengandung pola SQL Injection pada kolom username, yaitu admin' OR 1=1 # --. Pengujian ini dilakukan untuk mengetahui apakah aplikasi melakukan validasi dan sanitasi terhadap input pengguna sebelum diproses oleh sistem autentikasi. Selanjutnya, pada Gambar 3.1.2, berdasarkan hasil pengujian, sistem berhasil mengarahkan pengguna ke halaman utama aplikasi dan menampilkan menu Sampel Lingkungan, Laboratorium, dan Spesimen Klinis, serta informasi akun pengguna pada bagian kanan atas. Kondisi tersebut menunjukkan bahwa input yang digunakan pada pengujian sebelumnya berhasil memengaruhi proses autentikasi dan menyebabkan pengguna dapat masuk ke dalam aplikasi tanpa melalui mekanisme autentikasi semestinya."
+ATURAN GAYA PENULISAN (WAJIB IKUTI PERSIS CONTOH ACUAN):
+1. "executiveSummary":
+   - Paragraf 1 (persis pembuka seperti contoh): "Terdeteksi adanya beberapa potensi kerentanan yaitu **[Nama1]**, **[Nama2]** dan **[Nama3]**. pada ${displayAppName} (${cleanTargetUrl})."
+   - Pisahkan setiap paragraf dengan "\\n\\n" (BUKAN <br><br>).
+   - Paragraf 2 dst.: 1 paragraf LENGKAP (4–5 kalimat) per kerentanan, diawali: "Kerentanan **[Nama Kerentanan]** terjadi ketika ... Kondisi ini memungkinkan ... Kerentanan ini disebabkan oleh ... Disarankan agar pengelola aplikasi ..."
 
-ATURAN STRUKTUR pocNarrative:
-1. Rujuk setiap nomor screenshot secara kronologis ("Pada Gambar 3.X.1, ...", lalu "Selanjutnya, pada Gambar 3.X.2, ...").
-2. Jelaskan elemen visual nyata pada screenshot 1:
-   - Sebutkan domain / URL yang terlihat di address bar peramban (misal pendaftaran.labkesmas-makassar.go.id atau aspak.kemkes.go.id).
-   - Sebutkan nama kolom / form / parameter / path yang diuji (misal kolom username, path /files, parameter id).
-   - Sebutkan nilai input, payload, atau manipulasi yang dilakukan (misal admin' OR 1=1 # --, script payload, traversal parameter).
-   - Jelaskan tujuan dilakukannya pengujian tersebut (untuk mengetahui apakah aplikasi melakukan validasi, sanitasi, atau otorisasi).
-3. Jelaskan elemen visual nyata pada screenshot hasil / respons:
-   - Sebutkan secara spesifik apa yang muncul di layar: sebutkan menu-menu yang tampil, file-file internal yang terekspos, status akun pengguna di header, pesan respon server, dsb.
-   - Jelaskan bagaimana respon tersebut membuktikan keberhasilan eksploitasi.
-4. Tutup dengan kesimpulan teknis dari temuan tersebut ("Kondisi tersebut menunjukkan bahwa...").
-5. Buatkan juga 'imageCaptions' per gambar yang profesional dan deskriptif (contoh: "Gambar 3.1.1 Tampilan halaman login dengan input pola SQL Injection pada kolom username", "Gambar 3.1.2 Tampilan hasil pengujian setelah proses autentikasi berhasil").
+2. "vulnDetails[].techDescription" (ditampilkan di bawah ribbon "3. PoC" sebelum sub-judul "3.1."):
+   - WAJIB diawali dengan: "Kerentanan [Nama Kerentanan] terjadi ketika ..." (JANGAN menulis "Kerentanan ini terjadi..." atau "Aplikasi menunjukkan..." tanpa menyebut nama kerentanannya).
+   - 3–4 kalimat lengkap yang menjelaskan akar masalah, mekanisme celah pada endpoint/parameter, informasi apa yang terekspos, dan risikonya.
 
-KEMBALIKAN OUTPUT HANYA BERUPA JSON VALID TANPA MARKDOWN CODEBLOCK (\`\`\`json) DENGAN STRUKTUR PERSIS BERIKUT:
+3. "vulnDetails[].pocNarrative" & "vulnDetails[].imageDescriptions":
+   - "imageDescriptions": WAJIB berupa array string dengan jumlah elemen SAMA PERSIS dengan jumlah screenshot PoC pada temuan tersebut (1 paragraf panjang 4–5 kalimat MENDALAM per gambar, yang akan dicetak tepat di bawah caption masing-masing gambar meniru persis gaya bagian SQL Injection dokumen Labkesmas Makassar!).
+     * Setiap elemen wajib mengupas secara rinci dan faktual isi visual yang tampak nyata pada gambar tersebut: command/tool & seluruh parameter/flag yang dipakai (mis. sqlmap -r, --banner, --dbs, --tables, --random-agent), URL/endpoint/parameter target, kode status HTTP / redirect (mis. 301 redirect ke /login/do_login, 500 Internal Server Error), versi DBMS/OS/web server (mis. MariaDB, Apache, PHP, Debian), daftar nama database atau jumlah & contoh nama tabel yang terekspos, payload, pesan error teknis/path server/nomor baris kode, hingga makna/risiko pembuktian pada gambar tersebut.
+     * Awali secara alami (contoh: "Pada Gambar 3.X.1, dilakukan pengujian ..." atau "Berdasarkan hasil pengujian pada Gambar 3.X.2, ..."), gunakan kalimat teknis mengalir dan objektif, JANGAN menempelkan caption lengkap di awal kalimat, dan JANGAN mengarang detail yang tidak tampak di gambar.
+   - "pocNarrative": 1 paragraf ringkasan alur pengujian keseluruhan sebagai cadangan jika tidak ada gambar (merujuk HANYA nomor gambar, mis. "Gambar 3.X.1", "Gambar 3.X.2"). JANGAN menempelkan judul/caption panjang di dalam kalimat!
+   - Buatkan "imageCaptions" yang RINGKAS, NATURAL, SPESIFIK, & UNIK sesuai isi visual nyata masing-masing gambar dan diakhiri tanda titik, meniru persis gaya acuan Sirs:
+     * "Gambar 3.2.1 Tampilan repositori GitHub yang dapat diakses secara publik."
+     * "Gambar 3.3.1 Tampilan Error Database pada API Bridging."
+     * "Gambar 3.1.1 Tampilan hasil identifikasi SQL Injection menggunakan sqlmap pada parameter a."
+     * "Gambar 3.3.1 Tampilan pesan error PHP dan kesalahan query basis data."
+   - DILARANG KERAS memakai frasa baku/generik seperti "Tampilan pengujian temuan ...", "Tampilan bukti pengujian ...", atau "Screenshot PoC"!
+
+4. "vulnDetails[].impact":
+   - WAJIB diawali dengan: "Kerentanan [Nama Kerentanan]. Kondisi ini memungkinkan ..." (sebutkan nama kerentanannya secara eksplisit di awal!).
+   - 3–4 kalimat lengkap dan spesifik sesuai bukti PoC kerentanan tersebut (bukan kalimat generik).
+
+5. "vulnDetails[].recommendationsShort", "recommendationsMedium", "recommendationsLong":
+   - Masing-masing berisi 1 paragraf kalimat utuh yang operasional dan dapat langsung ditindaklanjuti:
+     * recommendationsShort: tindakan cepat/segera (tutup akses, nonaktifkan verbose error/listing, rotasi kredensial, atribut cookie, dll.).
+     * recommendationsMedium: perbaikan teknis menyeluruh (prepared statement/parameterized query, sanitasi & output encoding, validasi input, RBAC, secrets management).
+     * recommendationsLong: tata kelola jangka panjang (secure coding, audit kode berkala, hardening, monitoring, pentest rutin).
+   - Isi juga "recommendations" dengan array berisi 3 string: [recommendationsShort, recommendationsMedium, recommendationsLong].
+
+6. "conclusion":
+   - 1 paragraf pembuka (tanpa kalimat "Berikut kesimpulan..."), persis gaya: "Berdasarkan hasil validasi keamanan yang telah dilakukan terhadap ${displayAppName} (${cleanTargetUrl}), teridentifikasi Kerentanan [Nama1], [Nama2], dan [Nama3]."
+
+7. "vulnDetails[].conclusionItem":
+   - WAJIB berupa paragraf naratif mengalir 4 kalimat (BUKAN format key-value!):
+     "Kerentanan [Nama] dengan tingkat severity [CRITICAL/HIGH/MEDIUM/LOW] pada path [path] aplikasi ${cleanTargetUrl}. Kerentanan ini terjadi karena [akar masalah spesifik]. Kondisi ini memungkinkan [dampak nyata dari PoC]. Oleh karena itu, disarankan untuk [ringkasan rekomendasi utama]."
+
+KEMBALIKAN OUTPUT HANYA BERUPA JSON VALID TANPA MARKDOWN CODEBLOCK DENGAN STRUKTUR:
 {
   "executiveSummary": "...",
   "overallImpact": "...",
@@ -3186,11 +3288,51 @@ KEMBALIKAN OUTPUT HANYA BERUPA JSON VALID TANPA MARKDOWN CODEBLOCK (\`\`\`json) 
       "techDescription": "...",
       "pocNarrative": "...",
       "impact": "...",
-      "imageCaptions": ["Gambar 3.X.1 ...", "Gambar 3.X.2 ..."],
-      "recommendations": ["rekomendasi 1", "rekomendasi 2", "rekomendasi 3"]
+      "imageCaptions": ["Gambar 3.X.1 ..."],
+      "imageDescriptions": ["Pada Gambar 3.X.1, ... (4–5 kalimat detail spesifik isi visual gambar)"],
+      "recommendationsShort": "...",
+      "recommendationsMedium": "...",
+      "recommendationsLong": "...",
+      "recommendations": ["...", "...", "..."],
+      "conclusionItem": "..."
     }
   ]
 }`;
+
+  const cleanAiText = (val: any): string =>
+    typeof val === 'string'
+      ? val
+          .replace(/\r\n/g, '\n')
+          .replace(/<(?:b|strong)\b[^>]*>([\s\S]*?)<\/(?:b|strong)>/gi, '**$1**')
+          .replace(/<br\s*\/?>/gi, '\n')
+          .replace(/<\/p>\s*<p[^>]*>/gi, '\n\n')
+          .replace(/<\/?(?:p|div|span|ul|ol|li)[^>]*>/gi, '\n')
+          .replace(/\n{3,}/g, '\n\n')
+          .trim()
+      : '';
+
+  const sanitizeParsedNarrative = (parsed: any) => {
+    if (!parsed || typeof parsed !== 'object') return parsed;
+    if (typeof parsed.executiveSummary === 'string') parsed.executiveSummary = cleanAiText(parsed.executiveSummary);
+    if (typeof parsed.overallImpact === 'string') parsed.overallImpact = cleanAiText(parsed.overallImpact);
+    if (typeof parsed.conclusion === 'string') parsed.conclusion = cleanAiText(parsed.conclusion);
+    if (Array.isArray(parsed.vulnDetails)) {
+      parsed.vulnDetails = parsed.vulnDetails.map((d: any) => ({
+        ...d,
+        techDescription: cleanAiText(d.techDescription),
+        pocNarrative: cleanAiText(d.pocNarrative),
+        impact: cleanAiText(d.impact),
+        recommendationsShort: cleanAiText(d.recommendationsShort),
+        recommendationsMedium: cleanAiText(d.recommendationsMedium),
+        recommendationsLong: cleanAiText(d.recommendationsLong),
+        recommendations: Array.isArray(d.recommendations) ? d.recommendations.map(cleanAiText) : d.recommendations,
+        conclusionItem: cleanAiText(d.conclusionItem),
+        imageCaptions: Array.isArray(d.imageCaptions) ? d.imageCaptions.map(cleanAiText) : d.imageCaptions,
+        imageDescriptions: Array.isArray(d.imageDescriptions) ? d.imageDescriptions.map(cleanAiText) : d.imageDescriptions
+      }));
+    }
+    return parsed;
+  };
 
   const ai = new GoogleGenAI({
     apiKey,
@@ -3201,15 +3343,15 @@ KEMBALIKAN OUTPUT HANYA BERUPA JSON VALID TANPA MARKDOWN CODEBLOCK (\`\`\`json) 
     }
   });
 
-  // Prepare multimodal parts (images + prompt)
   const contentParts: any[] = [];
   vulnerabilities.forEach((v: any, vIdx: number) => {
     if (Array.isArray(v.images) && v.images.length > 0) {
       v.images.forEach((img: any, imgIdx: number) => {
         const resolved = resolveImageBase64(img.dataUrl);
         if (resolved) {
+          const hintCap = img.caption && !isGenericCaption(img.caption) ? ` (Catatan awal: ${img.caption})` : '';
           contentParts.push({
-            text: `[GAMBAR SCREENSHOT PoC: Gambar 3.${vIdx + 1}.${imgIdx + 1} - Temuan: ${v.name} (Caption: ${img.caption || ''})]:`
+            text: `[GAMBAR SCREENSHOT PoC: Gambar 3.${vIdx + 1}.${imgIdx + 1} - Temuan: ${v.name}${hintCap}]:`
           });
           contentParts.push({
             inlineData: {
@@ -3253,12 +3395,31 @@ KEMBALIKAN OUTPUT HANYA BERUPA JSON VALID TANPA MARKDOWN CODEBLOCK (\`\`\`json) 
                       type: Type.ARRAY,
                       items: { type: Type.STRING }
                     },
+                    imageDescriptions: {
+                      type: Type.ARRAY,
+                      items: { type: Type.STRING }
+                    },
+                    recommendationsShort: { type: Type.STRING },
+                    recommendationsMedium: { type: Type.STRING },
+                    recommendationsLong: { type: Type.STRING },
                     recommendations: {
                       type: Type.ARRAY,
                       items: { type: Type.STRING }
-                    }
+                    },
+                    conclusionItem: { type: Type.STRING }
                   },
-                  required: ['name', 'techDescription', 'pocNarrative', 'impact', 'recommendations']
+                  required: [
+                    'name',
+                    'techDescription',
+                    'pocNarrative',
+                    'impact',
+                    'imageCaptions',
+                    'imageDescriptions',
+                    'recommendationsShort',
+                    'recommendationsMedium',
+                    'recommendationsLong',
+                    'conclusionItem'
+                  ]
                 }
               }
             },
@@ -3266,9 +3427,8 @@ KEMBALIKAN OUTPUT HANYA BERUPA JSON VALID TANPA MARKDOWN CODEBLOCK (\`\`\`json) 
           }
         }
       });
-      // 25-second timeout per model for vision processing
       const timeoutPromise = new Promise((_, reject) =>
-        setTimeout(() => reject(new Error(`Timeout after 25s on ${modelName}`)), 25000)
+        setTimeout(() => reject(new Error(`Timeout after 35s on ${modelName}`)), 35000)
       );
       const response: any = await Promise.race([generatePromise, timeoutPromise]);
       rawText = response.text || '';
@@ -3279,84 +3439,167 @@ KEMBALIKAN OUTPUT HANYA BERUPA JSON VALID TANPA MARKDOWN CODEBLOCK (\`\`\`json) 
     }
   }
 
-  // If Gemini models are unavailable or busy, seamlessly generate high-grade CSIRT baseline narratives with rich detail
-  if (!rawText.trim()) {
-    const vulnNames = vulnerabilities.map((v: any) => v.name).join(' dan ');
-    const fallbackData = {
-      executiveSummary: `Terdeteksi adanya beberapa potensi kerentanan yaitu **${vulnNames}** pada aplikasi ${appName || 'Target'} (**${targetUrl || 'target.kemkes.go.id'}**). Temuan ini teridentifikasi selama pengujian keamanan sistem dan memerlukan penanganan serta mitigasi segera guna mencegah potensi eskalasi serangan atau kebocoran data.`,
-      overallImpact: `Kerentanan yang teridentifikasi berpotensi membuka celah terhadap kerahasiaan (Confidentiality) dan integritas (Integrity) data pada aplikasi ${appName || 'Target'}. Penyerang dapat memanfaatkan kelemahan ini untuk mengeksploitasi hak akses pengguna lain serta memperluas serangan ke infrastruktur internal.`,
-      conclusion: `Berdasarkan hasil pengujian keamanan yang telah dilakukan terhadap aplikasi ${appName || 'Target'} (**${targetUrl || 'target.kemkes.go.id'}**), teridentifikasi kerentanan **${vulnNames}**. Temuan ini memerlukan tindakan penutupan celah keamanan dan pembaruan konfigurasi sesuai rekomendasi yang diberikan.`,
-      vulnDetails: vulnerabilities.map((v: any, idx: number) => {
-        const subNum = `3.${idx + 1}`;
-        const caps = Array.isArray(v.images) && v.images.length > 0
-          ? v.images.map((img: any, imgIdx: number) => img.caption || `Gambar ${subNum}.${imgIdx + 1}`)
-          : (Array.isArray(v.imageCaptions) && v.imageCaptions.length > 0 ? v.imageCaptions : [`Gambar ${subNum}.1`]);
-        const cap1 = caps[0] || `Gambar ${subNum}.1`;
-        const cap2 = caps[1] || `Gambar ${subNum}.2`;
+  const buildFallbackVulnResponse = () => {
+    const names = vulnerabilities.map((v: any) => v.name);
+    const vulnNamesJoined =
+      names.length <= 1 ? names[0] || '' : names.length === 2 ? `${names[0]} dan ${names[1]}` : `${names.slice(0, -1).join(', ')} dan ${names[names.length - 1]}`;
+    const vulnNamesBold =
+      names.length <= 1 ? `**${names[0] || ''}**` : names.length === 2 ? `**${names[0]}** dan **${names[1]}**` : `**${names.slice(0, -1).join(', ')}** dan **${names[names.length - 1]}**`;
 
-        const lowerName = (v.name || '').toLowerCase();
-        let techDesc = `Kerentanan ${v.name} pada aplikasi ${targetUrl || appName} memungkinkan pengguna atau pihak luar mengeksploitasi mekanisme keamanan pada endpoint ${v.path || '/'}. Kondisi ini dapat dimanfaatkan oleh penyerang untuk mengakses atau memanipulasi data internal secara tidak sah.`;
-        let pocNarr = `Pada ${cap1}, dilakukan pengujian keamanan pada endpoint ${v.path || '/'} untuk memverifikasi mekanisme kontrol akses. Berdasarkan hasil pengujian, sistem merespons permintaan tanpa melakukan validasi yang memadai. Kondisi tersebut menunjukkan bahwa aplikasi belum menerapkan mekanisme keamanan semestinya.`;
-        let impact = `Kerentanan ${v.name} berpotensi menyebabkan pengungkapan data sensitif, penyalahgunaan wewenang akun, atau manipulasi data pada aplikasi ${appName || 'Target'}.`;
-        let recommendations = [
-          `Terapkan kontrol otorisasi dan validasi ketat di sisi server pada endpoint ${v.path || '/'}.`,
-          `Terapkan prinsip Least Privilege untuk seluruh pengguna dan service akun.`,
-          `Lakukan audit keamanan berkala dan peninjauan kode (secure code review).`
-        ];
+    const details = vulnerabilities.map((v: any, idx: number) => {
+      const subNum = `3.${idx + 1}`;
+      const caps = Array.isArray(v.images) && v.images.length > 0
+        ? v.images.map((img: any, imgIdx: number) =>
+            img.caption && !isGenericCaption(img.caption) ? img.caption : buildSmartCaption(v, subNum, imgIdx)
+          )
+        : (Array.isArray(v.imageCaptions) && v.imageCaptions.length > 0
+          ? v.imageCaptions.map((c: string, imgIdx: number) =>
+              c && !isGenericCaption(c) ? c : buildSmartCaption(v, subNum, imgIdx)
+            )
+          : [buildSmartCaption(v, subNum, 0)]);
+      const cap1 = `Gambar ${subNum}.1`;
+      const cap2 = caps.length > 1 ? `Gambar ${subNum}.2` : '';
 
-        if (lowerName.includes('directory listing') || lowerName.includes('indexing')) {
-          techDesc = `Kerentanan Directory Listing pada aplikasi ${targetUrl || 'aspak.kemkes.go.id'} memungkinkan siapa saja untuk melihat daftar file dan direktori yang tersedia pada web server. Hal ini berpotensi mengekspos file sensitif seperti file backup, skrip konfigurasi, dan dokumen internal yang dapat dimanfaatkan oleh penyerang untuk mendapatkan akses tidak sah.`;
-          pocNarr = `Pada ${cap1}, dilakukan pengujian terhadap web server aplikasi ${targetUrl || 'aspak.kemkes.go.id'} dengan mengakses path direktori ${v.path || '/files'} secara langsung melalui peramban web. Pengujian ini dilakukan untuk mengetahui apakah web server menerapkan mekanisme proteksi akses direktori atau mengizinkan pengindeksan direktori secara terbuka. Berdasarkan hasil pengujian pada ${cap1}, web server menampilkan halaman 'Index of ${v.path || '/files'}' secara publik lengkap dengan daftar file internal seperti Parent Directory dan dokumen file internal (daftar_akd.pdf) beserta informasi tanggal modifikasi serta ukuran file. Kondisi tersebut menunjukkan bahwa web server tidak menonaktifkan fitur directory indexing, sehingga pihak yang tidak berwenang dapat melihat struktur folder dan mengunduh berkas internal tanpa melalui proses autentikasi atau otorisasi semestinya.`;
-          impact = `Kerentanan Directory Listing menyebabkan penyerang dapat melihat dan mengunduh file yang ada dalam direktori web server. Hal ini dapat menjadi sangat fatal jika di dalam folder tersebut terdapat file backup konfigurasi, source code, atau data pengguna.`;
-          recommendations = [
-            'Nonaktifkan fitur directory listing/indexing pada konfigurasi web server (misal Options -Indexes pada Apache atau autoindex off pada Nginx).',
-            'Atur izin hak akses (permission) pada tingkat file system agar hanya mengizinkan pembacaan berkas sesuai kebutuhan aplikasi.',
-            'Letakkan file sensitif dan backup di luar direktori document root publik web server.'
-          ];
-        } else if (lowerName.includes('sql') || lowerName.includes('injection')) {
-          techDesc = `Kerentanan SQL Injection pada aplikasi ${targetUrl || 'target'} terjadi ketika input pengguna digabungkan langsung ke dalam query basis data tanpa proses sanitasi atau parameterisasi yang memadai. Kondisi ini memungkinkan penyerang memanipulasi logika query SQL untuk memotong proses autentikasi atau membaca data sensitif.`;
-          pocNarr = `Pada ${cap1}, dilakukan pengujian terhadap mekanisme autentikasi pada halaman login ${targetUrl || 'aplikasi'} dengan memasukkan input yang mengandung pola SQL Injection pada kolom username, yaitu admin' OR 1=1 # --. Pengujian ini dilakukan untuk mengetahui apakah aplikasi melakukan validasi dan sanitasi terhadap input pengguna sebelum diproses oleh sistem autentikasi. Selanjutnya, pada ${cap2}, berdasarkan hasil pengujian, sistem berhasil mengarahkan pengguna ke halaman utama aplikasi dan menampilkan menu navigasi utama serta informasi akun pengguna pada bagian kanan atas. Kondisi tersebut menunjukkan bahwa input yang digunakan pada pengujian sebelumnya berhasil memengaruhi proses autentikasi dan menyebabkan pengguna dapat masuk ke dalam aplikasi tanpa melalui mekanisme autentikasi semestinya.`;
-          impact = `Penyerang dapat mengambil alih akun dengan hak istimewa (administrator), membocorkan seluruh data dalam database, memodifikasi data, atau bahkan mengeksekusi perintah pada sistem operasi server (RCE).`;
-          recommendations = [
-            'Gunakan Prepared Statements (Parameterized Queries) untuk seluruh interaksi basis data.',
-            'Terapkan Object-Relational Mapping (ORM) yang aman dan hindari konkatenasi string SQL secara manual.',
-            'Terapkan Web Application Firewall (WAF) untuk mendeteksi dan memblokir pola serangan SQL Injection.'
-          ];
-        } else if (lowerName.includes('idor') || lowerName.includes('object reference')) {
-          techDesc = `Kerentanan Insecure Direct Object Reference (IDOR) pada aplikasi ${targetUrl || 'target'} memungkinkan pengguna yang terautentikasi mengakses atau memanipulasi objek referensi internal secara langsung pada parameter permintaan tanpa adanya validasi otorisasi di sisi server.`;
-          pocNarr = `Pada ${cap1}, dilakukan pengujian otorisasi pada endpoint ${v.path || '/'} dengan mengidentifikasi parameter ID dokumen pada URL permintaan. Pengujian ini dilakukan untuk mengetahui apakah aplikasi memvalidasi hak kepemilikan data sebelum menyajikan informasi. Selanjutnya, pada ${cap2}, setelah nilai parameter ID diubah secara manual menjadi identifier milik pengguna lain, sistem tetap memberikan akses dan menampilkan data pribadi pengguna lain tersebut tanpa verifikasi hak akses. Kondisi tersebut membuktikan adanya kelemahan kontrol akses objek secara langsung.`;
-          impact = `Memungkinkan pengguna yang tidak berhak melihat, mengubah, atau menghapus data milik pengguna lain secara sewenang-wenang serta membocorkan informasi pribadi.`;
-          recommendations = [
-            'Pastikan setiap permintaan diverifikasi hak akses kepemilikan objeknya di sisi server.',
-            'Gunakan identifier acak (seperti UUID v4) untuk mencegah enumerasi ID berurutan.',
-            'Terapkan Role-Based Access Control (RBAC) yang ketat.'
-          ];
-        } else if (lowerName.includes('broken access') || lowerName.includes('access control')) {
-          techDesc = `Kerentanan Broken Access Control pada aplikasi ${targetUrl || 'target'} terjadi karena kegagalan penegakan batasan hak akses antara pengguna biasa dan akun administratif.`;
-          pocNarr = `Pada ${cap1}, dilakukan pengujian kontrol akses dengan mengakses halaman atau fitur administratif aplikasi ${targetUrl || 'target'} menggunakan akun dengan hak akses terendah. Pengujian ini bertujuan untuk menguji keandalan penegakan hak akses pada level aplikasi. Selanjutnya pada ${cap2}, aplikasi berhasil menampilkan modul administratif dan mengizinkan eksekusi fungsi khusus tanpa memverifikasi kewenangan peran akun. Kondisi tersebut menunjukkan bahwa sistem belum menerapkan kontrol otorisasi yang memadai di sisi server.`;
-          impact = `Penyerang dapat mengekskalasi hak akses menjadi administrator dan mengendalikan fitur inti aplikasi.`;
-          recommendations = [
-            'Terapkan prinsip Deny by Default untuk seluruh fungsi dan endpoint internal.',
-            'Lakukan validasi peran (role) di sisi server pada setiap fungsi administratif.',
-            'Gunakan mekanisme kontrol otorisasi terpusat.'
-          ];
+      const lowerName = (v.name || '').toLowerCase();
+      let execPara = `Kerentanan **${v.name}** terjadi ketika endpoint ${v.path || '/'} pada aplikasi belum menerapkan validasi dan kontrol keamanan yang memadai. Kondisi ini memungkinkan pihak yang tidak berwenang memanfaatkan celah tersebut untuk mengakses atau memanipulasi informasi internal. Kerentanan ini disebabkan oleh kurangnya penerapan mekanisme perlindungan keamanan pada sisi server. Disarankan agar pengelola aplikasi segera melakukan perbaikan konfigurasi serta validasi menyeluruh sesuai rekomendasi pada laporan ini.`;
+      let techDesc = `Kerentanan ${v.name} terjadi ketika aplikasi tidak menerapkan validasi dan kontrol keamanan secara memadai pada endpoint ${v.path || '/'}, sehingga berpotensi dimanfaatkan oleh pihak yang tidak berwenang untuk mengakses atau memengaruhi pemrosesan sistem. Kondisi ini meningkatkan risiko kebocoran informasi internal maupun penyalahgunaan fitur aplikasi.`;
+      let pocNarr = `Berdasarkan hasil validasi, pada ${cap1} dilakukan pengujian keamanan pada endpoint ${v.path || '/'} aplikasi ${cleanTargetUrl}. ${cap2 ? `Selanjutnya, pada ${cap2}, ` : ''}hasil pengujian menunjukkan bahwa sistem merespons permintaan tanpa menerapkan pembatasan atau validasi yang memadai. Kondisi tersebut menunjukkan perlunya perbaikan konfigurasi dan mekanisme keamanan pada endpoint terkait.`;
+      let impact = `Kerentanan ${v.name}. Kondisi ini memungkinkan pihak yang tidak berwenang memanfaatkan kelemahan pada endpoint ${v.path || '/'} untuk mengakses informasi internal atau mengganggu integritas data dan layanan pada ${displayAppName}.`;
+      let recShort = `Membatasi akses sementara dan menambahkan validasi keamanan segera pada endpoint ${v.path || '/'} untuk mengurangi risiko eksploitasi.`;
+      let recMedium = `Memperbaiki mekanisme validasi input, otorisasi, dan konfigurasi keamanan aplikasi untuk menutup akar permasalahan ${v.name}.`;
+      let recLong = `Menerapkan standar Secure Coding, audit keamanan kode secara berkala, serta pengujian keamanan aplikasi rutin pada seluruh modul sistem.`;
+      let causeShort = `belum memadainya mekanisme validasi dan perlindungan keamanan pada endpoint ${v.path || '/'}`;
+
+      if (lowerName.includes('directory listing') || lowerName.includes('indexing')) {
+        causeShort = `fitur directory indexing pada web server masih aktif`;
+        execPara = `Kerentanan **${v.name}** terjadi ketika web server mengizinkan penjelajahan daftar file dan direktori secara terbuka pada path ${v.path || '/'}. Kondisi ini memungkinkan pihak yang tidak berwenang melihat struktur folder maupun mengunduh dokumen internal tanpa proses autentikasi. Kerentanan ini disebabkan oleh konfigurasi directory indexing yang belum dinonaktifkan. Disarankan agar pengelola aplikasi segera menonaktifkan fitur directory listing serta memindahkan berkas sensitif ke luar direktori publik.`;
+        techDesc = `Kerentanan ${v.name} terjadi ketika web server mengizinkan pengindeksan direktori secara terbuka pada path ${v.path || '/'} tanpa adanya file indeks default maupun pembatasan akses. Kondisi ini memungkinkan siapa saja melihat daftar file, folder internal, serta dokumen cadangan yang tersimpan pada server.`;
+        pocNarr = `Berdasarkan hasil validasi, pada ${cap1} dilakukan pengujian terhadap web server ${cleanTargetUrl} dengan mengakses path direktori ${v.path || '/files'} secara langsung melalui peramban web. Hasil pengujian menampilkan daftar indeks direktori secara publik tanpa proses autentikasi atau otorisasi. Kondisi tersebut menunjukkan bahwa fitur directory indexing belum dinonaktifkan.`;
+        impact = `Kerentanan ${v.name}. Kondisi ini memungkinkan penyerang melihat struktur folder dan mengunduh file internal di direktori web server. Risiko dapat menjadi fatal apabila di dalam direktori tersebut terdapat berkas cadangan konfigurasi, source code, atau dokumen sensitif lainnya.`;
+        recShort = `Menonaktifkan fitur directory indexing pada konfigurasi web server (Options -Indexes pada Apache atau autoindex off; pada Nginx) serta menambahkan file indeks default kosong.`;
+        recMedium = `Mengatur izin hak akses (file permission) serta memindahkan berkas internal atau file backup ke luar direktori document root publik.`;
+        recLong = `Menerapkan standar hardening konfigurasi web server secara konsisten dan melaksanakan evaluasi konfigurasi keamanan secara berkala.`;
+      } else if (lowerName.includes('sql') || lowerName.includes('injection')) {
+        causeShort = `input pengguna pada endpoint ${v.path || '/'} diproses langsung dalam query database tanpa validasi dan parameterisasi`;
+        execPara = `Kerentanan **${v.name}** terjadi ketika input pengguna pada endpoint ${v.path || '/'} diproses langsung dalam query SQL tanpa validasi dan sanitasi yang memadai. Kondisi ini memungkinkan penyerang memanipulasi query database untuk mengekstraksi informasi basis data maupun melewati mekanisme autentikasi. Kerentanan ini disebabkan oleh penerapan query SQL yang tidak aman serta penanganan error yang belum memadai. Disarankan agar pengelola aplikasi menerapkan Prepared Statements, validasi input, serta menonaktifkan tampilan verbose error pada lingkungan production.`;
+        techDesc = `Kerentanan ${v.name} terjadi ketika aplikasi tidak melakukan validasi dan sanitasi input secara memadai pada endpoint ${v.path || '/'}, sehingga input yang dimanipulasi dapat memengaruhi query SQL yang dijalankan oleh database. Kondisi ini membuka peluang pengungkapan informasi sensitif dari database maupun manipulasi alur logika aplikasi.`;
+        pocNarr = `Berdasarkan hasil validasi, pada ${cap1} dilakukan pengujian input pada endpoint ${v.path || '/'} aplikasi ${cleanTargetUrl}. ${cap2 ? `Selanjutnya, pada ${cap2}, ` : ''}respon aplikasi menunjukkan bahwa input yang diberikan memengaruhi pemrosesan query database atau memunculkan informasi detail database. Kondisi tersebut mengindikasikan belum memadainya validasi input serta parameterisasi query pada sisi server.`;
+        impact = `Kerentanan ${v.name}. Kondisi ini memungkinkan pihak yang tidak berwenang memanipulasi query SQL pada endpoint ${v.path || '/'} untuk mengekstraksi informasi basis data, melewati mekanisme autentikasi, atau mengungkap informasi struktur internal database pada ${displayAppName}.`;
+        recShort = `Menonaktifkan tampilan verbose database error pada lingkungan production serta memeriksa dan memperbaiki query SQL pada endpoint ${v.path || '/'}.`;
+        recMedium = `Menerapkan Prepared Statement atau Parameterized Query pada seluruh interaksi database serta validasi input yang ketat berdasarkan tipe dan format data.`;
+        recLong = `Melakukan audit keamanan kode secara berkala pada fungsi yang berinteraksi dengan database serta menerapkan standar Secure Coding dan pengujian keamanan aplikasi rutin.`;
+      } else if (lowerName.includes('xss') || lowerName.includes('cross-site')) {
+        causeShort = `input pengguna dicerminkan atau dirender ke halaman web tanpa sanitasi dan output encoding yang memadai`;
+        execPara = `Kerentanan **${v.name}** terjadi ketika aplikasi menampilkan kembali input pengguna pada endpoint ${v.path || '/'} tanpa proses sanitasi atau output encoding yang memadai. Kondisi ini memungkinkan penyerang menyisipkan skrip berbahaya yang dieksekusi di peramban korban. Kerentanan ini disebabkan oleh kurangnya validasi masukan serta tidak diterapkannya context-aware output encoding. Disarankan agar pengelola aplikasi menerapkan output encoding, sanitasi input, serta kebijakan Content Security Policy (CSP).`;
+        techDesc = `Kerentanan ${v.name} terjadi ketika aplikasi menerima dan merender kembali input pengguna pada endpoint ${v.path || '/'} tanpa proses sanitasi maupun encoding karakter khusus HTML/JavaScript. Kondisi ini memungkinkan eksekusi skrip di sisi peramban pengguna ketika mengakses halaman atau tautan yang telah dimodifikasi.`;
+        pocNarr = `Berdasarkan hasil validasi, pada ${cap1} dilakukan pengujian penyisipan payload skrip pada endpoint ${v.path || '/'} aplikasi ${cleanTargetUrl}. ${cap2 ? `Selanjutnya, pada ${cap2}, ` : ''}respon halaman menunjukkan bahwa input belum di-encode dengan benar sehingga berpotensi dieksekusi oleh peramban. Kondisi tersebut menunjukkan perlunya penerapan sanitasi input dan output encoding.`;
+        impact = `Kerentanan ${v.name}. Kondisi ini memungkinkan penyerang mengeksekusi skrip berbahaya di peramban pengguna, yang berpotensi menyebabkan pencurian cookie sesi (session hijacking), manipulasi tampilan halaman, maupun pengalihan korban ke situs berbahaya.`;
+        recShort = `Menerapkan validasi input dan output encoding pada parameter yang terdampak serta menambahkan atribut HttpOnly, Secure, dan SameSite pada cookie sesi.`;
+        recMedium = `Menerapkan context-sensitive output encoding secara menyeluruh serta konfigurasi Content Security Policy (CSP) untuk membatasi eksekusi skrip tidak sah.`;
+        recLong = `Menerapkan standar Secure Coding untuk pencegahan XSS serta melaksanakan pengujian keamanan otomatis dan audit kode secara berkala.`;
+      } else if (lowerName.includes('error') || lowerName.includes('verbose') || lowerName.includes('disclosure')) {
+        causeShort = `aplikasi menampilkan pesan kesalahan (verbose error) secara detail kepada pengguna pada lingkungan production`;
+        execPara = `Kerentanan **${v.name}** terjadi ketika aplikasi menampilkan pesan kesalahan teknis secara detail pada endpoint ${v.path || '/'} saat terjadi gangguan pemrosesan. Kondisi ini memungkinkan pihak yang tidak berwenang memperoleh informasi internal seperti path direktori server, nama fungsi, maupun detail konfigurasi. Kerentanan ini disebabkan oleh konfigurasi penanganan error yang belum disesuaikan untuk lingkungan production. Disarankan agar pengelola aplikasi menonaktifkan tampilan error detail dan menggantinya dengan pesan kesalahan umum.`;
+        techDesc = `Kerentanan ${v.name} terjadi ketika aplikasi tidak menyembunyikan pesan error internal pada lingkungan production, sehingga detail teknis seperti lokasi file server, baris kode, atau pesan database dapat dilihat langsung oleh pengguna pada endpoint ${v.path || '/'}. Informasi tersebut dapat dimanfaatkan sebagai bahan pengintaian untuk serangan lanjutan.`;
+        pocNarr = `Berdasarkan hasil validasi, pada ${cap1} terlihat bahwa aplikasi ${cleanTargetUrl} pada endpoint ${v.path || '/'} menampilkan pesan error teknis secara detail saat menerima input tertentu. Informasi internal yang terekspos meliputi struktur path server dan detail kesalahan pemrosesan. Kondisi tersebut menunjukkan konfigurasi penanganan error belum aman.`;
+        impact = `Kerentanan ${v.name}. Kondisi ini memungkinkan pihak yang tidak berwenang memperoleh informasi internal seperti lokasi berkas server, fungsi aplikasi, atau detail kesalahan database yang dapat dimanfaatkan untuk memetakan kelemahan sistem dan membantu serangan lanjutan.`;
+        recShort = `Menonaktifkan tampilan verbose error pada lingkungan production (misalnya set display_errors ke Off) dan menggantinya dengan pesan kesalahan umum.`;
+        recMedium = `Menerapkan mekanisme exception handling terpusat yang hanya mencatat detail teknis kesalahan di log internal server tanpa menampilkannya kepada pengguna.`;
+        recLong = `Menerapkan standar hardening konfigurasi server dan framework secara konsisten serta memantau log kesalahan sistem secara berkala.`;
+      } else if (lowerName.includes('cookie')) {
+        causeShort = `cookie sesi tidak dilengkapi atribut keamanan Secure, HttpOnly, dan SameSite`;
+        execPara = `Kerentanan **${v.name}** terjadi ketika cookie sesi pada aplikasi tidak dilengkapi atribut keamanan seperti Secure, HttpOnly, dan SameSite. Kondisi ini menyebabkan lemahnya perlindungan terhadap cookie sesi pengguna sehingga meningkatkan risiko pencurian sesi. Kerentanan ini disebabkan oleh konfigurasi manajemen sesi yang belum mengikuti praktik keamanan. Disarankan agar pengelola aplikasi segera menambahkan atribut keamanan cookie tersebut dan meninjau seluruh konfigurasi sesi.`;
+        techDesc = `Kerentanan ${v.name} terjadi ketika cookie sesi pada endpoint ${v.path || '/'} tidak dilengkapi atribut keamanan Secure, HttpOnly, dan SameSite. Kondisi ini melemahkan perlindungan terhadap cookie sesi dan berpotensi meningkatkan risiko penyalahgunaan sesi maupun serangan CSRF.`;
+        pocNarr = `Berdasarkan hasil validasi, pada ${cap1} terlihat bahwa cookie sesi pada endpoint ${v.path || '/'} aplikasi ${cleanTargetUrl} belum dilengkapi atribut keamanan yang memadai (Secure, HttpOnly, dan/atau SameSite). Kondisi tersebut meningkatkan risiko penyalahgunaan cookie sesi apabila terjadi serangan lanjutan.`;
+        impact = `Kerentanan ${v.name}. Kondisi ini dapat melemahkan mekanisme perlindungan cookie sesi pada aplikasi karena tidak dilengkapi atribut keamanan Secure, HttpOnly, dan SameSite, sehingga berpotensi meningkatkan risiko pencurian cookie sesi, penyalahgunaan sesi pengguna, serta serangan Cross-Site Request Forgery (CSRF).`;
+        recShort = `Menambahkan atribut Secure, HttpOnly, dan SameSite pada konfigurasi cookie sesi aplikasi di lingkungan production.`;
+        recMedium = `Melakukan evaluasi menyeluruh terhadap manajemen sesi dan memastikan seluruh cookie sensitif telah menggunakan atribut keamanan sesuai kebutuhan.`;
+        recLong = `Menerapkan standar konfigurasi keamanan cookie dan sesi secara konsisten di seluruh aplikasi serta melakukan peninjauan konfigurasi secara berkala.`;
+      } else if (lowerName.includes('source code') || lowerName.includes('github') || lowerName.includes('repository')) {
+        causeShort = `repositori kode sumber dapat diakses secara publik dan memuat informasi sensitif`;
+        execPara = `Kerentanan **${v.name}** terjadi ketika source code aplikasi tersimpan dalam repositori yang dapat diakses secara publik tanpa pembatasan akses. Kondisi ini memungkinkan pihak yang tidak berwenang melihat dan mengunduh source code maupun kredensial internal yang tertanam. Kerentanan ini disebabkan oleh konfigurasi visibilitas repositori yang bersifat publik. Disarankan agar pengelola aplikasi segera menjadikan repositori privat, menghapus informasi sensitif, serta merotasi seluruh kredensial yang terekspos.`;
+        techDesc = `Kerentanan ${v.name} terjadi ketika repositori kode sumber aplikasi ${cleanTargetUrl} dapat diakses secara publik tanpa pembatasan autentikasi. Kondisi ini memungkinkan pihak tidak berwenang menelusuri arsitektur aplikasi dan menemukan kredensial atau konfigurasi internal yang tertanam di dalam kode.`;
+        pocNarr = `Berdasarkan hasil validasi, pada ${cap1} terlihat repositori kode sumber yang berkaitan dengan ${displayAppName} dapat diakses secara publik. Kondisi tersebut berpotensi membuka informasi arsitektur aplikasi maupun kredensial sensitif bagi pihak yang tidak berwenang.`;
+        impact = `Kerentanan ${v.name}. Kondisi ini memungkinkan pihak yang tidak berwenang melihat dan mengunduh kode sumber serta berpotensi menyalahgunakan kredensial atau konfigurasi internal yang tersimpan di dalam repositori untuk mengakses layanan terkait tanpa izin.`;
+        recShort = `Mengubah repositori menjadi privat serta segera melakukan rotasi terhadap seluruh kredensial, token, atau kunci API yang berpotensi terekspos.`;
+        recMedium = `Menghapus seluruh informasi sensitif dari kode sumber dan riwayat commit, lalu memindahkan kredensial ke secret manager atau environment variables yang aman.`;
+        recLong = `Menerapkan tata kelola repositori dengan prinsip Least Privilege serta mengaktifkan pemindaian rahasia (secret scanning) otomatis pada siklus pengembangan.`;
+      }
+
+      const conclusionItem = `Kerentanan ${v.name} dengan tingkat severity ${v.severity || 'HIGH'} pada path ${v.path || '/'} aplikasi ${cleanTargetUrl}. Kerentanan ini terjadi karena ${causeShort}. ${impact.replace(/^Kerentanan\s+[^.]+\.\s*/i, '')} Oleh karena itu, disarankan untuk segera ${recShort.charAt(0).toLowerCase() + recShort.slice(1)}`;
+
+      const buildFallbackImageDescription = (imgIdx: number): string => {
+        const fig = `Gambar ${subNum}.${imgIdx + 1}`;
+        const endpointLabel = v.path || '/';
+        if (lowerName.includes('sql') || lowerName.includes('injection')) {
+          if (imgIdx === 0) {
+            return `Pada ${fig}, dilakukan pengujian keamanan pada endpoint ${endpointLabel} aplikasi ${cleanTargetUrl} dengan mengirimkan parameter uji untuk mengidentifikasi potensi kerentanan ${v.name}. Hasil pengujian menunjukkan bahwa input pengguna tidak tervalidasi atau diparameterisasi dengan baik sehingga berpotensi memengaruhi perintah kueri pada sisi basis data. Respons aplikasi yang berbeda terhadap masukan khusus mengindikasikan adanya indikasi kuat celah injeksi pada parameter terkait. Kondisi ini membuktikan bahwa mekanisme perlindungan kueri perlu segera dievaluasi dan diperbaiki secara menyeluruh.`;
+          }
+          if (imgIdx === 1) {
+            return `Berdasarkan hasil pengujian lanjutan pada ${fig}, aplikasi ${cleanTargetUrl} memberikan respons yang mengungkap informasi teknis terkait basis data maupun perilaku eksekusi kueri saat menerima payload SQL. Temuan tersebut memperkuat bukti bahwa parameter pada endpoint ${endpointLabel} dapat dimanipulasi untuk berinteraksi langsung dengan mesin basis data di balik aplikasi. Apabila tidak segera ditangani, pihak yang tidak berwenang dapat memanfaatkan celah ini untuk mengidentifikasi struktur basis data maupun mengekstraksi informasi sensitif yang tersimpan.`;
+          }
+          return `Pada ${fig}, terlihat tahapan lanjutan validasi kerentanan ${v.name} terhadap aplikasi ${cleanTargetUrl} pada endpoint ${endpointLabel}. Bukti visual tersebut menunjukkan adanya respons sistem yang mengonfirmasi lemahnya sanitasi input dan pembatasan akses pada lapisan basis data. Secara keseluruhan, rangkaian bukti pengujian menunjukkan tingginya risiko keamanan terhadap kerahasiaan serta integritas data aplikasi apabila perbaikan tidak segera diterapkan.`;
         }
+        if (lowerName.includes('directory listing') || lowerName.includes('indexing')) {
+          return `Pada ${fig}, dilakukan pengujian akses langsung terhadap direktori ${endpointLabel} pada aplikasi ${cleanTargetUrl} melalui peramban web tanpa proses autentikasi. Respons server menampilkan daftar berkas maupun subdirektori secara terbuka karena fitur directory indexing pada web server masih aktif. Kondisi ini memungkinkan pihak yang tidak berwenang memetakan struktur direktori internal serta mengunduh berkas sensitif atau cadangan apabila tersimpan pada path tersebut.`;
+        }
+        if (lowerName.includes('xss') || lowerName.includes('cross-site')) {
+          return `Pada ${fig}, dilakukan pengujian penyisipan payload skrip pada endpoint ${endpointLabel} aplikasi ${cleanTargetUrl} untuk mengevaluasi penanganan sanitasi input dan output encoding. Tangkapan layar memperlihatkan bahwa karakter khusus maupun skrip uji yang dikirimkan diproses kembali oleh aplikasi tanpa penyaringan yang memadai. Kondisi tersebut berpotensi memungkinkan eksekusi skrip berbahaya di peramban pengguna lain yang membuka tautan atau halaman terdampak.`;
+        }
+        if (lowerName.includes('error') || lowerName.includes('verbose') || lowerName.includes('disclosure')) {
+          return `Pada ${fig}, terlihat bahwa aplikasi ${cleanTargetUrl} pada endpoint ${endpointLabel} menampilkan pesan kesalahan teknis secara rinci kepada pengguna saat menerima masukan tidak sesuai. Informasi internal seperti pesan kesalahan pemrosesan, nama berkas, fungsi, maupun struktur path server dapat terbaca secara langsung dari tampilan respons. Pengungkapan detail teknis ini berpotensi memudahkan pihak yang tidak berwenang dalam memetakan arsitektur aplikasi untuk serangan lanjutan.`;
+        }
+        if (lowerName.includes('source code') || lowerName.includes('github') || lowerName.includes('repository')) {
+          return `Pada ${fig}, terlihat repositori kode sumber yang berkaitan dengan ${displayAppName} dapat diakses secara publik tanpa pembatasan autentikasi. Tangkapan layar memperlihatkan struktur berkas proyek maupun informasi teknis internal yang semestinya hanya dapat diakses oleh pengelola berwenang. Eksposur tersebut meningkatkan risiko kebocoran kredensial, konfigurasi layanan, serta alur logika bisnis aplikasi.`;
+        }
+        if (lowerName.includes('cookie')) {
+          return `Pada ${fig}, terlihat hasil pemeriksaan atribut cookie sesi pada aplikasi ${cleanTargetUrl} melalui perangkat pengembang peramban. Cookie sesi yang digunakan tidak dilengkapi atribut keamanan yang disarankan seperti Secure, HttpOnly, dan/atau SameSite. Kondisi ini melemahkan perlindungan sesi pengguna dan meningkatkan risiko pencurian sesi maupun serangan Cross-Site Request Forgery.`;
+        }
+        return `Pada ${fig}, dilakukan pengujian keamanan pada endpoint ${endpointLabel} aplikasi ${cleanTargetUrl} terkait temuan ${v.name}. Tangkapan layar menampilkan respons sistem yang mengindikasikan belum memadainya validasi, sanitasi, maupun kontrol keamanan pada endpoint tersebut. Temuan ini memerlukan perbaikan segera guna mencegah penyalahgunaan fungsi aplikasi maupun kebocoran informasi internal oleh pihak yang tidak berwenang.`;
+      };
 
-        return {
-          name: v.name,
-          techDescription: techDesc,
-          pocNarrative: pocNarr,
-          impact: impact,
-          imageCaptions: caps,
-          recommendations: recommendations
-        };
-      })
+      const imageDescriptions = Array.isArray(v.images) && v.images.length > 0
+        ? v.images.map((img: any, imgIdx: number) =>
+            img.description && String(img.description).trim()
+              ? String(img.description).trim()
+              : buildFallbackImageDescription(imgIdx)
+          )
+        : caps.map((_: string, imgIdx: number) => buildFallbackImageDescription(imgIdx));
+
+      return {
+        name: v.name,
+        techDescription: techDesc,
+        pocNarrative: pocNarr,
+        impact,
+        imageCaptions: caps,
+        imageDescriptions,
+        recommendationsShort: recShort,
+        recommendationsMedium: recMedium,
+        recommendationsLong: recLong,
+        recommendations: [recShort, recMedium, recLong],
+        conclusionItem,
+        _execPara: execPara
+      };
+    });
+
+    const execSummaryParas = [
+      `Terdeteksi adanya beberapa potensi kerentanan yaitu ${vulnNamesBold}. pada ${displayAppName} (${cleanTargetUrl}).`,
+      ...details.map((d: any) => d._execPara)
+    ];
+
+    return {
+      executiveSummary: execSummaryParas.join('\n\n'),
+      overallImpact: details.map((d: any) => d.impact).join('\n\n'),
+      conclusion: `Berdasarkan hasil validasi keamanan yang telah dilakukan terhadap ${displayAppName} (${cleanTargetUrl}), teridentifikasi Kerentanan ${vulnNamesJoined}.`,
+      vulnDetails: details.map(({ _execPara, ...rest }: any) => rest)
     };
+  };
 
+  if (!rawText.trim()) {
     return res.json({
       success: true,
       fallback: true,
-      data: fallbackData,
+      data: buildFallbackVulnResponse(),
       message: 'Narasi detail resmi CSIRT Kemenkes berhasil dibuat.'
     });
   }
@@ -3375,7 +3618,7 @@ KEMBALIKAN OUTPUT HANYA BERUPA JSON VALID TANPA MARKDOWN CODEBLOCK (\`\`\`json) 
     }
 
     if (cleaned.startsWith('{') && cleaned.endsWith('}')) {
-      const parsed = JSON.parse(cleaned);
+      const parsed = sanitizeParsedNarrative(JSON.parse(cleaned));
       if (parsed && typeof parsed === 'object') {
         return res.json({ success: true, data: parsed });
       }
@@ -3384,33 +3627,7 @@ KEMBALIKAN OUTPUT HANYA BERUPA JSON VALID TANPA MARKDOWN CODEBLOCK (\`\`\`json) 
     console.warn('[AI Vuln Narrative] JSON parse notice, returning baseline data:', parseErr?.message || parseErr);
   }
 
-  // If parsing failed or returned partial object, return the rich fallbackData
-  const vulnNames = (vulnerabilities || []).map((v: any) => v.name).join(' dan ');
-  const cleanDomain = (targetUrl || 'target.kemkes.go.id').replace(/[\(\)]/g, '').trim();
-  const safeFallback = {
-    executiveSummary: `Terdeteksi adanya beberapa potensi kerentanan yaitu **${vulnNames}** pada aplikasi ${appName || 'Target'} (**${cleanDomain}**). Temuan ini teridentifikasi selama pengujian keamanan sistem dan memerlukan penanganan serta mitigasi segera guna mencegah potensi eskalasi serangan atau kebocoran data.`,
-    overallImpact: `Kerentanan yang teridentifikasi berpotensi membuka celah terhadap kerahasiaan (Confidentiality) dan integritas (Integrity) data pada aplikasi ${appName || 'Target'}. Penyerang dapat memanfaatkan kelemahan ini untuk mengeksploitasi hak akses pengguna lain serta memperluas serangan ke infrastruktur internal.`,
-    conclusion: `Berdasarkan hasil pengujian keamanan yang telah dilakukan terhadap aplikasi ${appName || 'Target'} (**${cleanDomain}**), teridentifikasi kerentanan **${vulnNames}**. Temuan ini memerlukan tindakan penutupan celah keamanan dan pembaruan konfigurasi sesuai rekomendasi yang diberikan.`,
-    vulnDetails: (vulnerabilities || []).map((v: any, idx: number) => {
-      const subNum = `3.${idx + 1}`;
-      const caps = Array.isArray(v.images) && v.images.length > 0
-        ? v.images.map((img: any, imgIdx: number) => img.caption || `Gambar ${subNum}.${imgIdx + 1}`)
-        : (Array.isArray(v.imageCaptions) && v.imageCaptions.length > 0 ? v.imageCaptions : [`Gambar ${subNum}.1`]);
-      const cap1 = caps[0] || `Gambar ${subNum}.1`;
-      return {
-        name: v.name,
-        techDescription: `Kerentanan ${v.name} pada aplikasi ${cleanDomain} memungkinkan pihak tidak berwenang mengakses data internal melalui endpoint ${v.path || '/'}.`,
-        pocNarrative: `Pada ${cap1}, dilakukan pengujian keamanan pada endpoint ${v.path || '/'} untuk memverifikasi mekanisme kontrol akses. Berdasarkan hasil pengujian, sistem merespons permintaan dan menampilkan informasi internal secara terbuka.`,
-        impact: `Kerentanan ${v.name} berpotensi menyebabkan pengungkapan data sensitif atau manipulasi sistem.`,
-        imageCaptions: caps,
-        recommendations: [
-          `Terapkan kontrol otorisasi dan validasi ketat di sisi server pada endpoint ${v.path || '/'}.`,
-          `Terapkan prinsip Least Privilege.`
-        ]
-      };
-    })
-  };
-  return res.json({ success: true, fallback: true, data: safeFallback });
+  return res.json({ success: true, fallback: true, data: buildFallbackVulnResponse() });
 });
 
 // Dedicated Endpoint to generate detailed PoC Narrative for a single vulnerability from uploaded images
@@ -3419,6 +3636,7 @@ app.post('/api/generate-poc-from-images', async (req, res) => {
   const { appName, targetUrl, name, path: vPath, severity, owasp, notes, images, subNum } = req.body || {};
 
   const prefixSubNum = subNum || '3.1';
+  const cleanTargetUrl = (targetUrl || 'target.kemkes.go.id').replace(/[()]/g, '').trim();
   const resolvedImages: { mimeType: string; base64: string; caption: string; idx: number }[] = [];
   if (Array.isArray(images)) {
     images.forEach((img: any, idx: number) => {
@@ -3435,34 +3653,46 @@ app.post('/api/generate-poc-from-images', async (req, res) => {
   }
 
   const promptText = `Anda adalah Senior Cyber Security Analyst CSIRT Kementerian Kesehatan Indonesia.
-Tugas Anda adalah menganalisis screenshot bukti pengujian (PoC) untuk temuan kerentanan "${name || 'Kerentanan'}" pada aplikasi ${appName || 'Aplikasi Target'} (${targetUrl || 'target.kemkes.go.id'}).
+Tugas Anda adalah menganalisis screenshot bukti pengujian (PoC) untuk temuan kerentanan "${name || 'Kerentanan'}" pada aplikasi ${appName || 'Aplikasi Target'} (${cleanTargetUrl}).
 Endpoint: ${vPath || '/'}
 Risiko: ${severity || 'HIGH'} | OWASP: ${owasp || 'A01:2025'}
 Catatan Penguji: ${notes || 'Tidak ada catatan tambahan'}
 
-PANDUAN UTAMA:
-Buat narasi PoC (pocNarrative) yang SANGAT DETAIL, MENDALAM, DAN SECARA EKSPLISIT MENGURAIKAN ELEMEN-ELEMEN YANG BENAR-BENAR TAMPAK DI GAMBAR SCREENSHOT.
+ATURAN PENULISAN (DILARANG memakai tag HTML <br>, <p>, <b>):
+1. "techDescription": WAJIB diawali "Kerentanan ${name || 'Kerentanan'} terjadi ketika ..." (3–4 kalimat lengkap menjelaskan akar masalah & risiko).
+2. "imageDescriptions": WAJIB berupa array string dengan jumlah elemen SAMA PERSIS dengan jumlah screenshot PoC (${resolvedImages.length} gambar). Setiap elemen akan dicetak TEPAT DI BAWAH caption masing-masing gambar (meniru persis gaya bagian SQL Injection pada laporan resmi Labkesmas Makassar!).
+   - Setiap elemen WAJIB berupa 1 paragraf panjang 4–5 kalimat MENDALAM, rinci, dan faktual yang membaca langsung teks/elemen visual nyata pada screenshot tersebut:
+     * Tool/perintah & seluruh flag/parameter yang tampak di terminal/browser (contoh: sqlmap -r req.txt --banner --random-agent --dbs --tables).
+     * URL/domain/endpoint target, parameter yang diuji, dan perilaku HTTP/redirect (contoh: HTTP 301 redirect ke /login/do_login, status 500, header response).
+     * Versi teknologi/DBMS/OS/web server yang terlihat (contoh: MySQL/MariaDB 10.11.14, Linux Debian, Apache 2.4.65, PHP).
+     * Nama database, jumlah tabel, serta contoh nama tabel/kolom/berkas/path direktori/nomor baris kode/pesan error spesifik yang terbaca di gambar.
+     * Kalimat penutup yang menjelaskan makna teknis dan risiko nyata dari bukti pada gambar tersebut.
+   - Awali secara alami (mis. "Pada Gambar ${prefixSubNum}.1, ..." atau "Berdasarkan hasil pengujian pada Gambar ${prefixSubNum}.2, ..."). JANGAN menempelkan judul/caption lengkap di dalam kalimat dan JANGAN mengarang detail yang tidak tampak di gambar!
+3. "pocNarrative": 1 paragraf ringkasan alur pengujian keseluruhan sebagai cadangan apabila gambar belum memiliki deskripsi (merujuk HANYA nomor gambar, mis. "Gambar ${prefixSubNum}.1", "Gambar ${prefixSubNum}.2").
+4. "impact": WAJIB diawali "Kerentanan ${name || 'Kerentanan'}. Kondisi ini memungkinkan ..." (3 kalimat spesifik sesuai bukti PoC).
+5. "imageCaptions": array caption yang RINGKAS, NATURAL, SPESIFIK, & UNIK sesuai isi visual masing-masing gambar dan diakhiri tanda titik, mengikuti gaya dokumen acuan Sirs:
+   - Contoh bagus: "Gambar ${prefixSubNum}.1 Tampilan repositori GitHub yang dapat diakses secara publik.", "Gambar ${prefixSubNum}.1 Tampilan Error Database pada API Bridging.", "Gambar ${prefixSubNum}.1 Tampilan pesan error PHP dan kesalahan query basis data."
+   - DILARANG KERAS memakai frasa baku/generik seperti "Tampilan pengujian temuan ...", "Tampilan bukti pengujian ...", atau "Screenshot PoC"!
+6. "conclusionItem": paragraf naratif mengalir 4 kalimat (BUKAN format key-value!): "Kerentanan ${name || 'Kerentanan'} dengan tingkat severity ${severity || 'HIGH'} pada path ${vPath || '/'} aplikasi ${cleanTargetUrl}. Kerentanan ini terjadi karena ... Kondisi ini memungkinkan ... Oleh karena itu, disarankan untuk ..."
 
-CONTOH KEDALAMAN DAN FORMAT NARASI DETAIL YANG WAJIB ANDA IKUTI:
-"Pada Gambar ${prefixSubNum}.1, dilakukan pengujian terhadap mekanisme autentikasi pada halaman login pendaftaran.labkesmas-makassar.go.id dengan memasukkan input yang mengandung pola SQL Injection pada kolom username, yaitu admin' OR 1=1 # --. Pengujian ini dilakukan untuk mengetahui apakah aplikasi melakukan validasi dan sanitasi terhadap input pengguna sebelum diproses oleh sistem autentikasi. Selanjutnya, pada Gambar ${prefixSubNum}.2, berdasarkan hasil pengujian, sistem berhasil mengarahkan pengguna ke halaman utama aplikasi dan menampilkan menu Sampel Lingkungan, Laboratorium, dan Spesimen Klinis, serta informasi akun pengguna pada bagian kanan atas. Kondisi tersebut menunjukkan bahwa input yang digunakan pada pengujian sebelumnya berhasil memengaruhi proses autentikasi dan menyebabkan pengguna dapat masuk ke dalam aplikasi tanpa melalui mekanisme autentikasi semestinya."
-
-ATURAN STRUKTUR:
-1. Rujuk nomor gambar secara eksplisit: "Pada Gambar ${prefixSubNum}.1, ...", dan jika ada gambar kedua: "Selanjutnya, pada Gambar ${prefixSubNum}.2, ...".
-2. Sebutkan domain / URL yang terlihat di address bar peramban screenshot.
-3. Sebutkan nama kolom / form / parameter / path yang diuji dan nilai input / payload yang diketikkan di gambar.
-4. Sebutkan tujuan pengujian.
-5. Sebutkan secara spesifik apa yang muncul di layar hasil (nama menu, data, file, username, status).
-6. Berikan kesimpulan teknis dari temuan tersebut.
-7. Buatkan array 'imageCaptions' per gambar yang deskriptif dan profesional.
-
-Format JSON yang harus dihasilkan:
+Format JSON:
 {
-  "techDescription": "penjelasan teknis detail",
-  "pocNarrative": "narasi pengujian detail menguraikan elemen gambar",
-  "impact": "dampak kerentanan",
+  "techDescription": "...",
+  "pocNarrative": "...",
+  "impact": "...",
   "imageCaptions": ["Gambar ${prefixSubNum}.1 ..."],
-  "recommendations": ["rekomendasi 1", "rekomendasi 2"]
+  "imageDescriptions": ["Pada Gambar ${prefixSubNum}.1, ... (4–5 kalimat detail spesifik membaca elemen screenshot)"],
+  "recommendationsShort": "rekomendasi jangka pendek",
+  "recommendationsMedium": "rekomendasi jangka menengah",
+  "recommendationsLong": "rekomendasi jangka panjang",
+  "recommendations": ["pendek", "menengah", "panjang"],
+  "conclusionItem": "..."
 }`;
+
+  const cleanStr = (v: any) =>
+    typeof v === 'string'
+      ? v.replace(/<br\s*\/?>/gi, '\n').replace(/<\/?(?:p|div|b|strong|span)[^>]*>/gi, '').trim()
+      : '';
 
   if (apiKey) {
     try {
@@ -3473,7 +3703,8 @@ Format JSON yang harus dihasilkan:
 
       const parts: any[] = [];
       resolvedImages.forEach(img => {
-        parts.push({ text: `[GAMBAR SCREENSHOT: Gambar ${prefixSubNum}.${img.idx} (Caption awal: "${img.caption}")]:` });
+        const isGeneric = !img.caption || /tampilan\s+(?:pengujian\s+temuan|bukti\s+pengujian|temuan\s+poc)|^gambar\s+\d+\.\d+(?:\.\d+)?\.?$/i.test(img.caption.trim());
+        parts.push({ text: `[GAMBAR SCREENSHOT: Gambar ${prefixSubNum}.${img.idx}${isGeneric ? '' : ` (Catatan awal: "${img.caption}")`}]:` });
         parts.push({
           inlineData: {
             mimeType: img.mimeType,
@@ -3483,12 +3714,11 @@ Format JSON yang harus dihasilkan:
       });
       parts.push({ text: promptText });
 
-      // Try resilient fast vision models in priority order
-      const visionModels = ['gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-flash-latest'];
+      const visionModels = ['gemini-3.8-flash', 'gemini-flash-latest', 'gemini-3.1-flash-lite'];
       for (const modelName of visionModels) {
         try {
           const timeoutPromise = new Promise((_, reject) =>
-            setTimeout(() => reject(new Error(`Timeout 25s on ${modelName}`)), 25000)
+            setTimeout(() => reject(new Error(`Timeout 35s on ${modelName}`)), 35000)
           );
           const generatePromise = ai.models.generateContent({
             model: modelName,
@@ -3505,12 +3735,30 @@ Format JSON yang harus dihasilkan:
                     type: Type.ARRAY,
                     items: { type: Type.STRING }
                   },
+                  imageDescriptions: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING }
+                  },
+                  recommendationsShort: { type: Type.STRING },
+                  recommendationsMedium: { type: Type.STRING },
+                  recommendationsLong: { type: Type.STRING },
                   recommendations: {
                     type: Type.ARRAY,
                     items: { type: Type.STRING }
-                  }
+                  },
+                  conclusionItem: { type: Type.STRING }
                 },
-                required: ['techDescription', 'pocNarrative', 'impact', 'imageCaptions', 'recommendations']
+                required: [
+                  'techDescription',
+                  'pocNarrative',
+                  'impact',
+                  'imageCaptions',
+                  'imageDescriptions',
+                  'recommendationsShort',
+                  'recommendationsMedium',
+                  'recommendationsLong',
+                  'conclusionItem'
+                ]
               }
             }
           });
@@ -3528,7 +3776,24 @@ Format JSON yang harus dihasilkan:
 
           if (cleaned.startsWith('{') && cleaned.endsWith('}')) {
             const parsed = JSON.parse(cleaned);
-            if (parsed && typeof parsed === 'object' && parsed.pocNarrative) {
+            if (
+              parsed &&
+              typeof parsed === 'object' &&
+              (parsed.pocNarrative || (Array.isArray(parsed.imageDescriptions) && parsed.imageDescriptions.length > 0))
+            ) {
+              parsed.techDescription = cleanStr(parsed.techDescription);
+              parsed.pocNarrative = cleanStr(parsed.pocNarrative);
+              parsed.impact = cleanStr(parsed.impact);
+              parsed.recommendationsShort = cleanStr(parsed.recommendationsShort);
+              parsed.recommendationsMedium = cleanStr(parsed.recommendationsMedium);
+              parsed.recommendationsLong = cleanStr(parsed.recommendationsLong);
+              parsed.conclusionItem = cleanStr(parsed.conclusionItem);
+              if (Array.isArray(parsed.imageCaptions)) {
+                parsed.imageCaptions = parsed.imageCaptions.map(cleanStr);
+              }
+              if (Array.isArray(parsed.imageDescriptions)) {
+                parsed.imageDescriptions = parsed.imageDescriptions.map(cleanStr);
+              }
               return res.json({ success: true, data: parsed, model: modelName });
             }
           }
@@ -3541,15 +3806,20 @@ Format JSON yang harus dihasilkan:
     }
   }
 
-  // Fallback high quality narrative
   const cap1 = `Gambar ${prefixSubNum}.1`;
-  const cap2 = `Gambar ${prefixSubNum}.2`;
+  const cap2 = resolvedImages.length > 1 ? `Gambar ${prefixSubNum}.2` : '';
   const lowerName = (name || '').toLowerCase();
-  let techDesc = `Kerentanan ${name} pada aplikasi ${targetUrl || appName} memungkinkan pihak yang tidak berwenang mengeksploitasi mekanisme penanganan data pada endpoint ${vPath || '/'}.`;
-  let pocNarr = `Pada ${cap1}, dilakukan pengujian terhadap mekanisme keamanan pada halaman ${targetUrl || 'aplikasi'} pada endpoint ${vPath || '/'}. Pengujian ini dilakukan untuk mengetahui apakah aplikasi melakukan verifikasi dan sanitasi terhadap input sebelum diproses. Berdasarkan hasil pengujian pada ${cap2 || cap1}, sistem berhasil merespons permintaan dan menampilkan data yang diminta tanpa pembatasan yang memadai. Kondisi tersebut menunjukkan bahwa mekanisme keamanan aplikasi belum memadai.`;
+  let techDesc = `Kerentanan ${name} terjadi ketika mekanisme keamanan pada endpoint ${vPath || '/'} aplikasi ${cleanTargetUrl} belum diterapkan secara memadai.`;
+  let pocNarr = `Berdasarkan hasil validasi, pada ${cap1} dilakukan pengujian keamanan pada endpoint ${vPath || '/'} aplikasi ${cleanTargetUrl}. ${cap2 ? `Selanjutnya, pada ${cap2}, ` : ''}sistem merespons permintaan tanpa menerapkan pembatasan atau validasi yang memadai. Kondisi tersebut menunjukkan perlunya perbaikan pada mekanisme keamanan aplikasi.`;
+  let recShort = `Membatasi akses sementara dan menambahkan validasi keamanan segera pada endpoint ${vPath || '/'}.`;
+  let recMedium = `Memperbaiki logika aplikasi serta konfigurasi keamanan untuk menutup akar permasalahan ${name}.`;
+  let recLong = `Menerapkan standar Secure Coding, audit keamanan kode secara berkala, serta pengujian keamanan rutin.`;
 
   if (lowerName.includes('directory listing')) {
-    pocNarr = `Pada ${cap1}, dilakukan pengujian terhadap web server aplikasi ${targetUrl || 'aspak.kemkes.go.id'} dengan mengakses path direktori ${vPath || '/files'} secara langsung melalui peramban web. Pengujian ini dilakukan untuk mengetahui apakah web server menerapkan mekanisme proteksi akses direktori atau mengizinkan pengindeksan direktori secara terbuka. Berdasarkan hasil pengujian pada ${cap1}, web server menampilkan halaman 'Index of ${vPath || '/files'}' secara publik lengkap dengan daftar file internal seperti Parent Directory dan dokumen file internal (daftar_akd.pdf) beserta informasi tanggal modifikasi serta ukuran file. Kondisi tersebut menunjukkan bahwa web server tidak menonaktifkan fitur directory indexing, sehingga pihak yang tidak berwenang dapat melihat struktur folder dan mengunduh berkas internal tanpa melalui proses autentikasi atau otorisasi semestinya.`;
+    pocNarr = `Berdasarkan hasil validasi, pada ${cap1} dilakukan pengujian terhadap web server aplikasi ${cleanTargetUrl} dengan mengakses path direktori ${vPath || '/files'} secara langsung melalui peramban web. Hasil pengujian menampilkan halaman indeks direktori secara publik tanpa proses autentikasi atau otorisasi. Kondisi tersebut menunjukkan bahwa fitur directory indexing belum dinonaktifkan.`;
+    recShort = `Menonaktifkan fitur directory indexing pada konfigurasi web server (Options -Indexes pada Apache atau autoindex off; pada Nginx).`;
+    recMedium = `Mengatur izin hak akses (file permission) serta memindahkan berkas internal atau file backup ke luar direktori document root publik.`;
+    recLong = `Menerapkan standar hardening konfigurasi web server secara konsisten dan melaksanakan evaluasi konfigurasi secara berkala.`;
   }
 
   return res.json({
@@ -3558,12 +3828,68 @@ Format JSON yang harus dihasilkan:
     data: {
       techDescription: techDesc,
       pocNarrative: pocNarr,
-      impact: `Kerentanan ${name} dapat menyebabkan pengungkapan informasi internal dan meningkatkan potensi eksploitasi lebih lanjut.`,
-      imageCaptions: resolvedImages.map((_, i) => `Gambar ${prefixSubNum}.${i + 1} Tampilan bukti pengujian ${name}`),
-      recommendations: [
-        `Terapkan kontrol otorisasi dan sanitasi ketat di sisi server pada endpoint ${vPath || '/'}.`,
-        `Terapkan pembatasan hak akses sesuai prinsip Least Privilege.`
-      ]
+      impact: `Kerentanan ${name}. Kondisi ini memungkinkan pengungkapan informasi internal dan meningkatkan potensi eksploitasi lebih lanjut pada aplikasi ${cleanTargetUrl}.`,
+      imageCaptions: resolvedImages.map((_, i) => {
+        const fig = `Gambar ${prefixSubNum}.${i + 1}`;
+        if (lowerName.includes('directory listing') || lowerName.includes('indexing')) {
+          return `${fig} Tampilan indeks direktori terbuka${vPath && vPath !== '/' ? ` pada ${vPath}` : ' pada web server'}.`;
+        }
+        if (lowerName.includes('error') && (lowerName.includes('sql') || lowerName.includes('database') || lowerName.includes('db'))) {
+          return `${fig} Tampilan Error Database pada aplikasi.`;
+        }
+        if (lowerName.includes('error') || lowerName.includes('verbose') || lowerName.includes('stack trace')) {
+          return i === 0
+            ? `${fig} Tampilan pesan error teknis yang terekspos pada aplikasi.`
+            : `${fig} Tampilan detail error database dan struktur path server.`;
+        }
+        if (lowerName.includes('sql') || lowerName.includes('injection')) {
+          return `${fig} Tampilan hasil identifikasi kerentanan SQL Injection${vPath && vPath !== '/' ? ` pada ${vPath}` : ''}.`;
+        }
+        if (lowerName.includes('xss') || lowerName.includes('cross-site')) {
+          return `${fig} Tampilan hasil injeksi skrip XSS pada halaman aplikasi.`;
+        }
+        if (lowerName.includes('source code') || lowerName.includes('github') || lowerName.includes('repository')) {
+          return `${fig} Tampilan repositori GitHub yang dapat diakses secara publik.`;
+        }
+        if (lowerName.includes('cookie')) {
+          return `${fig} Tampilan konfigurasi atribut cookie sesi pada peramban.`;
+        }
+        return `${fig} Tampilan respons aplikasi yang menunjukkan celah ${name || 'keamanan'}.`;
+      }),
+      imageDescriptions: resolvedImages.map((_, i) => {
+        const fig = `Gambar ${prefixSubNum}.${i + 1}`;
+        const endpointLabel = vPath || '/';
+        if (lowerName.includes('directory listing') || lowerName.includes('indexing')) {
+          return `Pada ${fig}, dilakukan pengujian akses langsung ke direktori ${endpointLabel} aplikasi ${cleanTargetUrl} melalui peramban web tanpa proses autentikasi. Tangkapan layar menampilkan daftar berkas dan subdirektori secara terbuka karena fitur directory indexing pada web server masih aktif. Kondisi ini memungkinkan pihak yang tidak berwenang melihat struktur folder internal maupun mengunduh berkas sensitif apabila tersedia pada direktori tersebut.`;
+        }
+        if (lowerName.includes('sql') || lowerName.includes('injection')) {
+          if (i === 0) {
+            return `Pada ${fig}, dilakukan pengujian keamanan pada endpoint ${endpointLabel} aplikasi ${cleanTargetUrl} untuk mengidentifikasi potensi kerentanan ${name || 'SQL Injection'}. Hasil pengujian menunjukkan bahwa parameter masukan diproses tanpa validasi atau parameterisasi yang memadai sehingga berpotensi memengaruhi perintah kueri SQL pada basis data. Respons aplikasi terhadap masukan uji menjadi indikasi kuat bahwa mekanisme pengamanan kueri perlu segera diperbaiki.`;
+          }
+          if (i === 1) {
+            return `Berdasarkan hasil pengujian lanjutan pada ${fig}, respons sistem pada endpoint ${endpointLabel} aplikasi ${cleanTargetUrl} menunjukkan perilaku basis data atau informasi teknis yang terpengaruh oleh input pengguna. Bukti ini memperkuat indikasi bahwa celah ${name || 'SQL Injection'} dapat dimanfaatkan untuk menelusuri struktur basis data di balik aplikasi. Risiko dapat berkembang menjadi pengungkapan maupun manipulasi data apabila tidak segera ditindaklanjuti.`;
+          }
+          return `Pada ${fig}, terlihat tahapan lanjutan validasi kerentanan ${name || 'SQL Injection'} terhadap endpoint ${endpointLabel} aplikasi ${cleanTargetUrl}. Rangkaian bukti pengujian menunjukkan lemahnya sanitasi input serta parameterisasi kueri pada lapisan aplikasi sehingga membuka peluang akses tidak sah ke data internal. Pengelola aplikasi disarankan segera menerapkan perbaikan teknis sesuai rekomendasi.`;
+        }
+        if (lowerName.includes('xss') || lowerName.includes('cross-site')) {
+          return `Pada ${fig}, dilakukan pengujian penyisipan payload skrip pada endpoint ${endpointLabel} aplikasi ${cleanTargetUrl} untuk menilai sanitasi input dan output encoding. Respons halaman memperlihatkan masukan uji belum di-encode secara aman sehingga berpotensi dieksekusi di peramban pengguna. Kondisi ini dapat dimanfaatkan untuk pencurian cookie sesi maupun manipulasi tampilan aplikasi.`;
+        }
+        if (lowerName.includes('error') || lowerName.includes('verbose') || lowerName.includes('stack trace')) {
+          return `Pada ${fig}, aplikasi ${cleanTargetUrl} pada endpoint ${endpointLabel} menampilkan pesan error teknis secara rinci ketika menerima masukan tertentu. Detail internal seperti pesan kesalahan database, nama berkas, maupun struktur direktori server terekspos langsung pada respons. Informasi tersebut dapat memudahkan pihak yang tidak berwenang memetakan kelemahan sistem untuk serangan lanjutan.`;
+        }
+        if (lowerName.includes('source code') || lowerName.includes('github') || lowerName.includes('repository')) {
+          return `Pada ${fig}, terlihat repositori kode sumber aplikasi ${appName || cleanTargetUrl} dapat diakses secara publik tanpa pembatasan autentikasi. Eksposur tersebut memungkinkan pihak tidak berwenang melihat struktur kode maupun potensi kredensial internal yang tersimpan di dalam repositori. Diperlukan perubahan visibilitas repositori menjadi privat serta rotasi kredensial yang terdampak.`;
+        }
+        if (lowerName.includes('cookie')) {
+          return `Pada ${fig}, hasil pemeriksaan atribut cookie sesi pada aplikasi ${cleanTargetUrl} menunjukkan belum diterapkannya atribut keamanan Secure, HttpOnly, dan/atau SameSite. Kondisi ini melemahkan perlindungan cookie sesi pengguna sehingga meningkatkan risiko pencurian sesi maupun serangan Cross-Site Request Forgery.`;
+        }
+        return `Pada ${fig}, dilakukan pengujian pada endpoint ${endpointLabel} aplikasi ${cleanTargetUrl} terkait temuan ${name || 'keamanan'}. Tangkapan layar menampilkan respons sistem yang mengindikasikan belum memadainya mekanisme validasi maupun kontrol keamanan pada endpoint terkait. Diperlukan perbaikan konfigurasi dan pengamanan teknis guna meminimalkan risiko penyalahgunaan lebih lanjut.`;
+      }),
+      recommendationsShort: recShort,
+      recommendationsMedium: recMedium,
+      recommendationsLong: recLong,
+      recommendations: [recShort, recMedium, recLong],
+      conclusionItem: `Kerentanan ${name} dengan tingkat severity ${severity || 'HIGH'} pada path ${vPath || '/'} aplikasi ${cleanTargetUrl}. Kerentanan ini terjadi karena mekanisme keamanan pada endpoint terkait belum memadai. Kondisi ini berpotensi mengakibatkan pengungkapan informasi maupun penyalahgunaan sistem. Oleh karena itu, disarankan untuk segera menerapkan mitigasi sesuai rekomendasi.`
     }
   });
 });

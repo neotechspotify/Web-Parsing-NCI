@@ -20,6 +20,7 @@ export interface PoCImage {
   id: string;
   dataUrl: string; // base64 data URL
   caption: string;
+  description?: string;
   width?: number;
   height?: number;
 }
@@ -38,6 +39,10 @@ export interface VulnerabilityItem {
   pocNarrative?: string;
   impact?: string;
   recommendations?: string[];
+  recommendationsShort?: string;
+  recommendationsMedium?: string;
+  recommendationsLong?: string;
+  conclusionItem?: string;
 }
 
 export interface ReportMeta {
@@ -51,6 +56,7 @@ export interface ReportMeta {
   signerRole: string; // e.g. "Ketua Tim Kerja Penyelenggaraan Layanan Tim Tanggap Insiden Siber (CSIRT) dan Pelindungan Data Pribadi (PDP)"
   signerName: string; // e.g. "Istiqomah, SS, MKM"
   signaturePlaceholder: string; // default "${ttd_pengirim}"
+  reportSource?: string;
   // Overall narratives
   executiveSummary?: string;
   overallImpact?: string;
@@ -229,13 +235,19 @@ export async function generateWordReport(
     }),
     new Paragraph({
       children: [
-        new TextRun({ text: '5. Simpulan', font: 'Arial', size: 22 })
+        new TextRun({ text: '5. Rekomendasi', font: 'Arial', size: 22 })
       ],
       spacing: { after: 60 }
     }),
     new Paragraph({
       children: [
-        new TextRun({ text: '6. Rekomendasi', font: 'Arial', size: 22 })
+        new TextRun({ text: '6. Kesimpulan', font: 'Arial', size: 22 })
+      ],
+      spacing: { after: 60 }
+    }),
+    new Paragraph({
+      children: [
+        new TextRun({ text: '7. Sumber Laporan', font: 'Arial', size: 22 })
       ],
       spacing: { after: 200 }
     })
@@ -467,7 +479,8 @@ export async function generateWordReport(
       });
     }
 
-    // Embed Screenshot Images
+    // Embed Screenshot Images + optional per-image detailed description
+    const hasPerImgDesc = Boolean(v.images && v.images.some(img => img.description?.trim()));
     if (v.images && v.images.length > 0) {
       for (let imgIdx = 0; imgIdx < v.images.length; imgIdx++) {
         const img = v.images[imgIdx];
@@ -492,33 +505,45 @@ export async function generateWordReport(
             }),
             new Paragraph({
               alignment: AlignmentType.CENTER,
-              spacing: { after: 160 },
+              spacing: { after: 140 },
               children: [
                 new TextRun({
                   text: img.caption || `Gambar ${subNum}.${imgIdx + 1} Tampilan temuan PoC ${v.name}`,
-                  italics: true,
                   size: 20,
                   font: 'Arial',
-                  color: '475569'
+                  color: '333333'
                 })
               ]
             })
           );
+          if (img.description?.trim()) {
+            img.description.split(/\n+/).forEach(p => {
+              if (p.trim()) {
+                children.push(
+                  new Paragraph({
+                    children: [new TextRun({ text: p.trim(), font: 'Arial', size: 22 })],
+                    alignment: AlignmentType.JUSTIFIED,
+                    spacing: { after: 160, line: 276 }
+                  })
+                );
+              }
+            });
+          }
         } catch (e) {
           console.warn('Failed to embed image:', e);
         }
       }
     }
 
-    // Narasi PoC
-    if (v.pocNarrative) {
+    // Narasi PoC (only when per-image descriptions aren't present)
+    if (!hasPerImgDesc && v.pocNarrative) {
       v.pocNarrative.split('\n\n').forEach(p => {
         if (p.trim()) {
           children.push(
             new Paragraph({
               children: [new TextRun({ text: p.trim(), font: 'Arial', size: 22 })],
               alignment: AlignmentType.JUSTIFIED,
-              spacing: { after: 140, line: 280 }
+              spacing: { after: 140, line: 276 }
             })
           );
         }
@@ -535,52 +560,41 @@ export async function generateWordReport(
     })
   );
 
-  const impactText =
-    meta.overallImpact ||
-    vulnerabilities.map(v => v.impact).filter(Boolean).join('\n\n') ||
-    `Kerentanan yang teridentifikasi berpotensi membuka celah terhadap kerahasiaan (Confidentiality) dan integritas (Integrity) data pada aplikasi ${meta.appName}. Penyerang dapat memanfaatkan kelemahan ini untuk mengeksploitasi hak akses pengguna lain serta memperluas serangan ke infrastruktur internal.`;
+  const impactParas: string[] = [];
+  const perVulnImpacts = vulnerabilities.filter(v => v.impact?.trim());
+  if (perVulnImpacts.length > 0) {
+    perVulnImpacts.forEach(v => {
+      const cleanImp = (v.impact || '').replace(/<br\s*\/?>/gi, '\n').trim();
+      const prefixed = cleanImp.toLowerCase().includes(v.name.toLowerCase())
+        ? cleanImp
+        : `Kerentanan ${v.name}. ${cleanImp}`;
+      prefixed.split(/\n+/).forEach(p => {
+        if (p.trim()) impactParas.push(p.trim());
+      });
+    });
+  } else {
+    const fallbackImp =
+      meta.overallImpact ||
+      `Kerentanan yang teridentifikasi berpotensi membuka celah terhadap kerahasiaan (Confidentiality) dan integritas (Integrity) data pada aplikasi ${meta.appName}. Penyerang dapat memanfaatkan kelemahan ini untuk mengeksploitasi hak akses pengguna lain serta memperluas serangan ke infrastruktur internal.`;
+    fallbackImp.replace(/<br\s*\/?>/gi, '\n').split(/\n+/).forEach(p => {
+      if (p.trim()) impactParas.push(p.trim());
+    });
+  }
 
-  impactText.split('\n\n').forEach(p => {
-    if (p.trim()) {
-      children.push(
-        new Paragraph({
-          children: [new TextRun({ text: p.trim(), font: 'Arial', size: 22 })],
-          alignment: AlignmentType.JUSTIFIED,
-          spacing: { after: 140, line: 280 }
-        })
-      );
-    }
+  impactParas.forEach(p => {
+    children.push(
+      new Paragraph({
+        children: [new TextRun({ text: p, font: 'Arial', size: 22 })],
+        alignment: AlignmentType.JUSTIFIED,
+        spacing: { after: 140, line: 276 }
+      })
+    );
   });
 
-  // 5. Simpulan
+  // 5. Rekomendasi
   children.push(
     new Paragraph({
-      text: '5. Simpulan',
-      heading: HeadingLevel.HEADING_1,
-      spacing: { before: 300, after: 120 }
-    })
-  );
-
-  const conclusionText =
-    meta.conclusion ||
-    `Berdasarkan hasil pengujian keamanan yang telah dilakukan terhadap aplikasi ${meta.appName} (${meta.targetUrl}), teridentifikasi kerentanan ${vulnerabilities.map(v => v.name).join(' dan ')}. Temuan ini memerlukan tindakan penutupan celah keamanan dan pembaruan konfigurasi sesuai rekomendasi yang diberikan.`;
-
-  conclusionText.split('\n\n').forEach(p => {
-    if (p.trim()) {
-      children.push(
-        new Paragraph({
-          children: [new TextRun({ text: p.trim(), font: 'Arial', size: 22 })],
-          alignment: AlignmentType.JUSTIFIED,
-          spacing: { after: 140, line: 280 }
-        })
-      );
-    }
-  });
-
-  // 6. Rekomendasi
-  children.push(
-    new Paragraph({
-      text: '6. Rekomendasi',
+      text: '5. Rekomendasi',
       heading: HeadingLevel.HEADING_1,
       spacing: { before: 300, after: 120 }
     }),
@@ -592,49 +606,130 @@ export async function generateWordReport(
           size: 22
         })
       ],
-      spacing: { after: 140 }
+      spacing: { before: 0, after: 100, line: 276 }
     })
   );
 
-  vulnerabilities.forEach(v => {
+  vulnerabilities.forEach((v, vIdx) => {
     children.push(
       new Paragraph({
         children: [
           new TextRun({
-            text: `Rekomendasi ${v.name}:`,
-            bold: true,
+            text: `Kerentanan ${v.name}`,
+            bold: false,
             font: 'Arial',
             size: 22,
-            color: '1E293B'
+            color: '000000'
           })
         ],
-        spacing: { before: 120, after: 80 }
+        spacing: { before: vIdx === 0 ? 0 : 100, after: 0, line: 276 }
       })
     );
 
-    const recs = v.recommendations && v.recommendations.length > 0
-      ? v.recommendations
-      : [
-          `Terapkan validasi dan kontrol akses ketat pada endpoint ${v.path}.`,
-          `Lakukan audit keamanan berkala dan peninjauan kode (secure code review).`,
-          `Terapkan prinsip Least Privilege untuk seluruh pengguna dan layanan sistem.`
-        ];
+    const legacyRecs = v.recommendations || [];
+    const shortRec = v.recommendationsShort?.trim() || legacyRecs[0] || `Terapkan mitigasi sementara dan validasi keamanan ketat pada endpoint ${v.path}.`;
+    const mediumRec = v.recommendationsMedium?.trim() || legacyRecs[1] || `Perbaiki logika aplikasi dan konfigurasi keamanan untuk menutup akar permasalahan ${v.name}.`;
+    const longRec = v.recommendationsLong?.trim() || legacyRecs.slice(2).join(' ') || `Lakukan audit keamanan kode dan pengujian keamanan secara berkala dengan standar Secure Coding.`;
 
-    recs.forEach((rec, rIdx) => {
+    const termBlocks = [
+      { label: '1. Rekomendasi jangka pendek', text: shortRec },
+      { label: '2. Rekomendasi jangka menengah', text: mediumRec },
+      { label: '3. Rekomendasi jangka panjang', text: longRec }
+    ];
+
+    termBlocks.forEach(tb => {
       children.push(
         new Paragraph({
-          children: [
-            new TextRun({
-              text: `${rIdx + 1}. ${rec.replace(/^\d+[\.\)]\s*/, '')}`,
-              font: 'Arial',
-              size: 22
-            })
-          ],
-          spacing: { after: 80, line: 260 }
+          children: [new TextRun({ text: tb.label, bold: false, font: 'Arial', size: 22 })],
+          spacing: { before: 0, after: 0, line: 276 }
+        }),
+        new Paragraph({
+          children: [new TextRun({ text: tb.text.replace(/^\d+[\.\)]\s*/, ''), font: 'Arial', size: 22 })],
+          alignment: AlignmentType.JUSTIFIED,
+          indent: { left: 709 },
+          spacing: { before: 0, after: 40, line: 276 }
         })
       );
     });
   });
+
+  // 6. Kesimpulan
+  children.push(
+    new Paragraph({
+      text: '6. Kesimpulan',
+      heading: HeadingLevel.HEADING_1,
+      spacing: { before: 300, after: 120 }
+    }),
+    new Paragraph({
+      children: [
+        new TextRun({
+          text: 'Berikut kesimpulan dari notifikasi kerentanan ini.',
+          font: 'Arial',
+          size: 22
+        })
+      ],
+      spacing: { after: 100 }
+    })
+  );
+
+  const conclusionItems: string[] = [];
+  const rawConcParas = (meta.conclusion || '')
+    .split('\n\n')
+    .map(s => s.trim())
+    .filter(s => s && !/^berikut kesimpulan/i.test(s));
+
+  if (rawConcParas.length > 1) {
+    conclusionItems.push(...rawConcParas.map(s => s.replace(/^\d+[\.\)]\s*/, '')));
+  } else {
+    const firstItem =
+      rawConcParas[0] ||
+      `Berdasarkan hasil validasi keamanan yang telah dilakukan terhadap aplikasi ${meta.appName} (${meta.targetUrl}), teridentifikasi kerentanan ${vulnerabilities.map(v => v.name).join(', ')}.`;
+    conclusionItems.push(firstItem.replace(/^\d+[\.\)]\s*/, ''));
+    vulnerabilities.forEach(v => {
+      conclusionItems.push(
+        v.conclusionItem?.trim() ||
+          `Kerentanan ${v.name} dengan tingkat severity ${v.severity} pada path ${v.path} aplikasi ${meta.targetUrl}. Diperlukan perbaikan dan mitigasi sesuai rekomendasi untuk mencegah penyalahgunaan.`
+      );
+    });
+  }
+
+  conclusionItems.forEach((item, idx) => {
+    children.push(
+      new Paragraph({
+        children: [
+          new TextRun({
+            text: `${idx + 1}. ${item}`,
+            font: 'Arial',
+            size: 22
+          })
+        ],
+        alignment: AlignmentType.JUSTIFIED,
+        spacing: { after: 100, line: 280 }
+      })
+    );
+  });
+
+  // 7. Sumber Laporan
+  children.push(
+    new Paragraph({
+      text: '7. Sumber Laporan',
+      heading: HeadingLevel.HEADING_1,
+      spacing: { before: 300, after: 120 }
+    }),
+    new Paragraph({
+      children: [
+        new TextRun({
+          text:
+            meta.reportSource?.trim() ||
+            'Berasal dari informasi kerentanan yang diterima melalui email Kemenkes CSIRT (csirt@kemkes.go.id)',
+          font: 'Arial',
+          size: 22
+        })
+      ],
+      alignment: AlignmentType.JUSTIFIED,
+      spacing: { after: 160, line: 280 }
+    })
+  );
 
   // Penutup & Tanda Tangan
   children.push(

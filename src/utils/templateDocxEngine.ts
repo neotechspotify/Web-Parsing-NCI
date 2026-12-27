@@ -4,6 +4,7 @@ export interface VulnImageItem {
   id: string;
   dataUrl: string; // base64 data url (data:image/png;base64,...)
   caption: string;
+  description?: string;
   width?: number;
   height?: number;
 }
@@ -12,13 +13,17 @@ export interface VulnerabilityItem {
   id: string;
   name: string;
   path: string;
-  severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW';
+  severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW' | 'INFO';
   owasp: string;
   status: 'OPEN' | 'RESOLVED' | 'IN_PROGRESS';
   techDescription?: string;
   pocNarrative?: string;
   impact?: string;
   recommendations?: string[];
+  recommendationsShort?: string;
+  recommendationsMedium?: string;
+  recommendationsLong?: string;
+  conclusionItem?: string;
   images?: VulnImageItem[];
 }
 
@@ -31,11 +36,15 @@ export interface VulnReportData {
   instansi: string;
   signerName: string;
   signerPosition: string;
+  reportSource?: string;
   executiveSummary: string;
   overallImpact: string;
   conclusion: string;
   vulnerabilities: VulnerabilityItem[];
 }
+
+const DEFAULT_REPORT_SOURCE =
+  'Berasal dari informasi kerentanan yang diterima melalui email Kemenkes CSIRT (csirt@kemkes.go.id)';
 
 function escapeXml(str: string): string {
   if (!str) return '';
@@ -48,43 +57,213 @@ function escapeXml(str: string): string {
 }
 
 /**
- * Creates standard justified paragraph
- * Supports markdown **bold** syntax to create bold text runs within the paragraph.
- * Configured with line spacing 1.5 lines (360 dxa) and Before: 0pt, After: 0pt as shown in Gambar 4.
- * Ruler starts flush at position 0 (no indentation) as shown in Gambar 3.
+ * Converts stray HTML tags (like <br>, <br><br>, <b>, <strong>, <p>) returned by AI into clean markdown/newlines
  */
-function createPara(text: string, options?: { bold?: boolean; align?: 'left' | 'center' | 'both' | 'right'; size?: number; color?: string; spacingBefore?: number; spacingAfter?: number; line?: number; indent?: number }): string {
-  const align = options?.align || 'both';
-  const size = options?.size || 22; // 11pt
-  const spacingBefore = options?.spacingBefore ?? 0; // 0 pt as in Gambar 4
-  const spacingAfter = options?.spacingAfter ?? 0;   // 0 pt as in Gambar 4
-  const line = options?.line ?? 360;                 // 1.5 lines as in Gambar 4
+function sanitizeRichText(text: string): string {
+  if (!text) return '';
+  return text
+    .replace(/\r\n/g, '\n')
+    .replace(/<(?:b|strong)\b[^>]*>([\s\S]*?)<\/(?:b|strong)>/gi, '**$1**')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/p>\s*<p[^>]*>/gi, '\n\n')
+    .replace(/<\/?(?:p|div|span|ul|ol|li)[^>]*>/gi, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function splitParagraphs(text: string): string[] {
+  return sanitizeRichText(text)
+    .split(/\n+/)
+    .map(p => p.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Extracts natural pixel dimensions directly from PNG, JPEG, GIF, or WebP bytes
+ * so Word images keep their exact aspect ratio and sharp native proportions.
+ */
+function getImageDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  if (!bytes || bytes.length < 24) return null;
+
+  // PNG signature: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const width = view.getUint32(16, false);
+    const height = view.getUint32(20, false);
+    if (width > 0 && height > 0) return { width, height };
+  }
+
+  // GIF signature: GIF87a / GIF89a
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) {
+    const width = bytes[6] | (bytes[7] << 8);
+    const height = bytes[8] | (bytes[9] << 8);
+    if (width > 0 && height > 0) return { width, height };
+  }
+
+  // JPEG signature: FF D8
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 9 < bytes.length) {
+      if (bytes[offset] !== 0xff) {
+        offset++;
+        continue;
+      }
+      const marker = bytes[offset + 1];
+      // Skip fill bytes
+      if (marker === 0xff) {
+        offset++;
+        continue;
+      }
+      // Standalone markers without length
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) {
+        offset += 2;
+        continue;
+      }
+      if (offset + 4 >= bytes.length) break;
+      const segLength = (bytes[offset + 2] << 8) | bytes[offset + 3];
+      if (segLength < 2) break;
+      // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15
+      const isSof =
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isSof && offset + 9 <= bytes.length) {
+        const height = (bytes[offset + 5] << 8) | bytes[offset + 6];
+        const width = (bytes[offset + 7] << 8) | bytes[offset + 8];
+        if (width > 0 && height > 0) return { width, height };
+      }
+      offset += 2 + segLength;
+    }
+  }
+
+  // WebP signature: RIFF....WEBP
+  if (
+    bytes.length >= 30 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    const chunk = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+    if (chunk === 'VP8X' && bytes.length >= 30) {
+      const width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+      const height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+      if (width > 0 && height > 0) return { width, height };
+    }
+    if (chunk === 'VP8 ' && bytes.length >= 30) {
+      const width = (bytes[26] | (bytes[27] << 8)) & 0x3fff;
+      const height = (bytes[28] | (bytes[29] << 8)) & 0x3fff;
+      if (width > 0 && height > 0) return { width, height };
+    }
+    if (chunk === 'VP8L' && bytes.length >= 25) {
+      const b0 = bytes[21];
+      const b1 = bytes[22];
+      const b2 = bytes[23];
+      const b3 = bytes[24];
+      const width = 1 + (((b1 & 0x3f) << 8) | b0);
+      const height = 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6));
+      if (width > 0 && height > 0) return { width, height };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Computes crisp Word display dimensions matching Sirs full content width (6.25 in = 600 px)
+ * while strictly preserving the original aspect ratio and avoiding page overflow.
+ */
+function fitImageDimensions(
+  naturalWidth: number,
+  naturalHeight: number,
+  maxWidthPx: number = 600,
+  maxHeightPx: number = 560
+): { widthPx: number; heightPx: number } {
+  if (!naturalWidth || !naturalHeight) {
+    return { widthPx: maxWidthPx, heightPx: Math.round((maxWidthPx * 9) / 16) };
+  }
+  const ratio = naturalWidth / naturalHeight;
+  // Fit to content width if wider, or up to natural width if image is smaller than content width (keeps sharp)
+  let widthPx = Math.min(naturalWidth, maxWidthPx);
+  // Ensure decent readability on medium-sized screenshots while avoiding extreme upscaling
+  if (naturalWidth >= 420 && naturalWidth < maxWidthPx) {
+    widthPx = maxWidthPx;
+  }
+  let heightPx = widthPx / ratio;
+  if (heightPx > maxHeightPx) {
+    heightPx = maxHeightPx;
+    widthPx = heightPx * ratio;
+  }
+  return {
+    widthPx: Math.max(120, Math.round(widthPx)),
+    heightPx: Math.max(60, Math.round(heightPx))
+  };
+}
+
+function createRunsXml(text: string, options?: { bold?: boolean; size?: number; color?: string }): string {
+  const size = options?.size || 22;
   const defaultBold = !!options?.bold;
   const colorTag = options?.color ? `<w:color w:val="${options.color}"/>` : '';
-  const indTag = options?.indent !== undefined ? `<w:ind w:left="${options.indent}"/>` : '';
 
-  // Parse text for **bold** markdown tokens if present
-  let runsXml = '';
   if (text.includes('**')) {
     const parts = text.split(/(\*\*[^*]+\*\*)/g);
+    let runsXml = '';
     for (const part of parts) {
       if (!part) continue;
       const isBold = part.startsWith('**') && part.endsWith('**');
       const cleanText = isBold ? part.slice(2, -2) : part;
-      const bTag = (isBold || defaultBold) ? '<w:b/><w:bCs/>' : '';
+      if (!cleanText) continue;
+      const bTag = isBold || defaultBold ? '<w:b/><w:bCs/>' : '';
       runsXml += `<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/>${bTag}${colorTag}<w:sz w:val="${size}"/><w:szCs w:val="${size}"/></w:rPr><w:t xml:space="preserve">${escapeXml(cleanText)}</w:t></w:r>`;
     }
-  } else {
-    const boldTag = defaultBold ? '<w:b/><w:bCs/>' : '';
-    runsXml = `<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/>${boldTag}${colorTag}<w:sz w:val="${size}"/><w:szCs w:val="${size}"/></w:rPr><w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r>`;
+    return runsXml;
   }
+
+  const boldTag = defaultBold ? '<w:b/><w:bCs/>' : '';
+  return `<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/>${boldTag}${colorTag}<w:sz w:val="${size}"/><w:szCs w:val="${size}"/></w:rPr><w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r>`;
+}
+
+/**
+ * Creates standard justified paragraph matching 86. Notifikasi Report - Aplikasi Sirs.docx
+ * (Arial 11pt, line spacing 276 = 1.15)
+ */
+function createPara(
+  text: string,
+  options?: {
+    bold?: boolean;
+    align?: 'left' | 'center' | 'both' | 'right';
+    size?: number;
+    color?: string;
+    spacingBefore?: number;
+    spacingAfter?: number;
+    line?: number;
+    indent?: number;
+  }
+): string {
+  const align = options?.align || 'both';
+  const size = options?.size || 22; // 11pt
+  const spacingBefore = options?.spacingBefore ?? 0;
+  const spacingAfter = options?.spacingAfter ?? 120;
+  const line = options?.line ?? 276;
+  const indTag = options?.indent !== undefined ? `<w:ind w:left="${options.indent}"/>` : '';
+  const runsXml = createRunsXml(text, { bold: options?.bold, size, color: options?.color });
 
   return `<w:p><w:pPr><w:spacing w:before="${spacingBefore}" w:after="${spacingAfter}" w:line="${line}" w:lineRule="auto"/>${indTag}<w:jc w:val="${align}"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="${size}"/><w:szCs w:val="${size}"/></w:rPr></w:pPr>${runsXml}</w:p>`;
 }
 
 /**
  * Creates the official Kemenkes CSIRT ribbon header (Grey background #B2B2B2 with bold white text)
- * Configured with ruler at position 0 (flush left margin, identical to body paragraphs) without numPr/ListParagraph list indentation.
  */
 function createRibbonHeader(title: string, bookmarkId?: number, ilvl: number = 0, sectionNumber?: string): string {
   const bmStart = bookmarkId ? `<w:bookmarkStart w:id="${bookmarkId}" w:name="_Toc${bookmarkId}"/>` : '';
@@ -96,14 +275,79 @@ function createRibbonHeader(title: string, bookmarkId?: number, ilvl: number = 0
     displayTitle = `${sectionNumber} ${displayTitle}`;
   }
 
-  return `<w:p><w:pPr><w:shd w:val="clear" w:color="auto" w:fill="B2B2B2"/><w:spacing w:before="120" w:after="120" w:line="360" w:lineRule="auto"/><w:ind w:left="0" w:firstLine="0" w:hanging="0"/><w:jc w:val="left"/><w:outlineLvl w:val="${outlineLvl}"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:bCs/><w:color w:val="FFFFFF" w:themeColor="background1"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:pPr>${bmStart}<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:bCs/><w:color w:val="FFFFFF" w:themeColor="background1"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr><w:t xml:space="preserve">${escapeXml(displayTitle)}</w:t></w:r>${bmEnd}</w:p>`;
+  return `<w:p><w:pPr><w:shd w:val="clear" w:color="auto" w:fill="B2B2B2"/><w:spacing w:before="140" w:after="100" w:line="320" w:lineRule="auto"/><w:ind w:left="0" w:firstLine="0" w:hanging="0"/><w:jc w:val="left"/><w:outlineLvl w:val="${outlineLvl}"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:bCs/><w:color w:val="FFFFFF" w:themeColor="background1"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:pPr>${bmStart}<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:bCs/><w:color w:val="FFFFFF" w:themeColor="background1"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr><w:t xml:space="preserve">${escapeXml(displayTitle)}</w:t></w:r>${bmEnd}</w:p>`;
 }
 
 /**
- * Creates an official recommendation list item (indented at 720 dxa with list numbering and 1.5 line spacing)
+ * Creates a numbered list paragraph using a dedicated numId so each section restarts cleanly at 1.
  */
-function createRecommendationItem(text: string): string {
-  return `<w:p><w:pPr><w:pStyle w:val="ListParagraph"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="39"/></w:numPr><w:spacing w:before="0" w:after="0" w:line="360" w:lineRule="auto"/><w:ind w:left="720"/><w:jc w:val="both"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr><w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r></w:p>`;
+function createNumberedListItem(
+  text: string,
+  numId: number,
+  options?: { bold?: boolean; spacingBefore?: number; spacingAfter?: number; line?: number; left?: number; hanging?: number }
+): string {
+  const spacingBefore = options?.spacingBefore ?? 0;
+  const spacingAfter = options?.spacingAfter ?? 0;
+  const line = options?.line ?? 276;
+  const left = options?.left ?? 709;
+  const hanging = options?.hanging ?? 360;
+  const runsXml = createRunsXml(text, { bold: options?.bold, size: 22 });
+
+  return `<w:p><w:pPr><w:pStyle w:val="ListParagraph"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="${numId}"/></w:numPr><w:spacing w:before="${spacingBefore}" w:after="${spacingAfter}" w:line="${line}" w:lineRule="auto"/><w:ind w:left="${left}" w:hanging="${hanging}"/><w:jc w:val="both"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:pPr>${runsXml}</w:p>`;
+}
+
+/**
+ * Creates a fresh decimal abstractNumId + allocator for independent <w:num> instances in word/numbering.xml
+ */
+function createNumberingAllocator(numberingXml: string): {
+  allocateNumId: () => number;
+  getUpdatedXml: () => string;
+} {
+  const absMatches = [...numberingXml.matchAll(/<w:abstractNum\s+w:abstractNumId="(\d+)"/g)];
+  const numMatches = [...numberingXml.matchAll(/<w:num\s+w:numId="(\d+)"/g)];
+  let maxAbsId = 0;
+  for (const m of absMatches) {
+    const val = parseInt(m[1], 10);
+    if (!isNaN(val) && val > maxAbsId) maxAbsId = val;
+  }
+  let maxNumId = 0;
+  for (const m of numMatches) {
+    const val = parseInt(m[1], 10);
+    if (!isNaN(val) && val > maxNumId) maxNumId = val;
+  }
+
+  const customAbsId = maxAbsId + 1;
+  const customAbsXml = `<w:abstractNum w:abstractNumId="${customAbsId}"><w:multiLevelType w:val="singleLevel"/><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="709" w:hanging="360"/></w:pPr><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:lvl></w:abstractNum>`;
+
+  const addedNums: string[] = [];
+  let updated = numberingXml;
+
+  const firstNumIdx = updated.indexOf('<w:num ');
+  if (firstNumIdx !== -1) {
+    updated = updated.slice(0, firstNumIdx) + customAbsXml + updated.slice(firstNumIdx);
+  } else {
+    const endIdx = updated.lastIndexOf('</w:numbering>');
+    if (endIdx !== -1) {
+      updated = updated.slice(0, endIdx) + customAbsXml + updated.slice(endIdx);
+    }
+  }
+
+  return {
+    allocateNumId: () => {
+      maxNumId += 1;
+      const curId = maxNumId;
+      addedNums.push(
+        `<w:num w:numId="${curId}"><w:abstractNumId w:val="${customAbsId}"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride></w:num>`
+      );
+      return curId;
+    },
+    getUpdatedXml: () => {
+      if (addedNums.length === 0) return updated;
+      const endIdx = updated.lastIndexOf('</w:numbering>');
+      if (endIdx === -1) return updated;
+      return updated.slice(0, endIdx) + addedNums.join('') + updated.slice(endIdx);
+    }
+  };
 }
 
 /**
@@ -122,12 +366,11 @@ function createSignerBlock(role: string, placeholder: string, name: string): str
 }
 
 /**
- * Creates table matching Section 2 of Kemenkes CSIRT template
+ * Creates table matching Section 2 of 86. Notifikasi Report - Aplikasi Sirs.docx
  */
 function createVulnTable(vulnerabilities: VulnerabilityItem[]): string {
-  const colWidths = [567, 1701, 2694, 1417, 1212, 889]; // Total: 8480 dxa
+  const colWidths = [567, 2100, 2100, 1450, 1280, 983]; // Total: 8480 dxa
 
-  // Table header row
   const headerCells = [
     { title: 'No', width: colWidths[0] },
     { title: 'Kerentanan', width: colWidths[1] },
@@ -139,39 +382,36 @@ function createVulnTable(vulnerabilities: VulnerabilityItem[]): string {
 
   let headerXml = '<w:tr><w:trPr><w:tblHeader/><w:trHeight w:val="280"/></w:trPr>';
   for (const h of headerCells) {
-    headerXml += `<w:tc><w:tcPr><w:tcW w:w="${h.width}" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="AEAAAA" w:themeFill="background2" w:themeFillShade="BF"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:line="276" w:lineRule="auto"/><w:jc w:val="center"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:bCs/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:bCs/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr><w:t>${escapeXml(h.title)}</w:t></w:r></w:p></w:tc>`;
+    headerXml += `<w:tc><w:tcPr><w:tcW w:w="${h.width}" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="AEAAAA" w:themeFill="background2" w:themeFillShade="BF"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:line="240" w:lineRule="auto"/><w:jc w:val="center"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:bCs/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:bCs/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr><w:t>${escapeXml(h.title)}</w:t></w:r></w:p></w:tc>`;
   }
   headerXml += '</w:tr>';
 
-  // Data rows
   let rowsXml = '';
   vulnerabilities.forEach((v, idx) => {
-    const sevColor = v.severity === 'CRITICAL' ? 'DC2626' : v.severity === 'HIGH' ? 'EA580C' : v.severity === 'MEDIUM' ? 'CA8A04' : '2563EB';
-
     rowsXml += `<w:tr><w:trPr><w:trHeight w:val="240"/></w:trPr>`;
 
     // Col 1: No
-    rowsXml += `<w:tc><w:tcPr><w:tcW w:w="${colWidths[0]}" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:line="276" w:lineRule="auto"/><w:jc w:val="center"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr><w:t>${idx + 1}.</w:t></w:r></w:p></w:tc>`;
+    rowsXml += `<w:tc><w:tcPr><w:tcW w:w="${colWidths[0]}" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:line="240" w:lineRule="auto"/><w:jc w:val="center"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr><w:t>${idx + 1}.</w:t></w:r></w:p></w:tc>`;
 
     // Col 2: Kerentanan
-    rowsXml += `<w:tc><w:tcPr><w:tcW w:w="${colWidths[1]}" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:line="276" w:lineRule="auto"/><w:jc w:val="left"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr><w:t>${escapeXml(v.name)}</w:t></w:r></w:p></w:tc>`;
+    rowsXml += `<w:tc><w:tcPr><w:tcW w:w="${colWidths[1]}" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:line="240" w:lineRule="auto"/><w:jc w:val="left"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr><w:t>${escapeXml(v.name)}</w:t></w:r></w:p></w:tc>`;
 
-    // Col 3: Path/Endpoint (Center aligned as requested)
-    rowsXml += `<w:tc><w:tcPr><w:tcW w:w="${colWidths[2]}" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:line="276" w:lineRule="auto"/><w:jc w:val="center"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr><w:t>${escapeXml(v.path || '/')}</w:t></w:r></w:p></w:tc>`;
+    // Col 3: Path/Endpoint
+    rowsXml += `<w:tc><w:tcPr><w:tcW w:w="${colWidths[2]}" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:line="240" w:lineRule="auto"/><w:jc w:val="center"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>${escapeXml(v.path || '/')}</w:t></w:r></w:p></w:tc>`;
 
-    // Col 4: Risiko (Black Bold only, no color, as requested)
-    rowsXml += `<w:tc><w:tcPr><w:tcW w:w="${colWidths[3]}" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:line="276" w:lineRule="auto"/><w:jc w:val="center"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:bCs/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:bCs/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr><w:t>${escapeXml(v.severity)}</w:t></w:r></w:p></w:tc>`;
+    // Col 4: Risiko (Bold black)
+    rowsXml += `<w:tc><w:tcPr><w:tcW w:w="${colWidths[3]}" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:line="240" w:lineRule="auto"/><w:jc w:val="center"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:bCs/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:bCs/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr><w:t>${escapeXml(v.severity)}</w:t></w:r></w:p></w:tc>`;
 
     // Col 5: OWASP
-    rowsXml += `<w:tc><w:tcPr><w:tcW w:w="${colWidths[4]}" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:line="276" w:lineRule="auto"/><w:jc w:val="center"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr><w:t>${escapeXml(v.owasp || 'A00:2025')}</w:t></w:r></w:p></w:tc>`;
+    rowsXml += `<w:tc><w:tcPr><w:tcW w:w="${colWidths[4]}" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:line="240" w:lineRule="auto"/><w:jc w:val="center"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr><w:t>${escapeXml(v.owasp || 'A00:2025')}</w:t></w:r></w:p></w:tc>`;
 
     // Col 6: Status
-    rowsXml += `<w:tc><w:tcPr><w:tcW w:w="${colWidths[5]}" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:line="276" w:lineRule="auto"/><w:jc w:val="center"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:bCs/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:bCs/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr><w:t>${escapeXml(v.status || 'OPEN')}</w:t></w:r></w:p></w:tc>`;
+    rowsXml += `<w:tc><w:tcPr><w:tcW w:w="${colWidths[5]}" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:line="240" w:lineRule="auto"/><w:jc w:val="center"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:bCs/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:bCs/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr><w:t>${escapeXml(v.status || 'OPEN')}</w:t></w:r></w:p></w:tc>`;
 
     rowsXml += `</w:tr>`;
   });
 
-  return `<w:tbl><w:tblPr><w:tblW w:w="8480" w:type="dxa"/><w:jc w:val="center"/><w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:left w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:right w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="auto"/></w:tblBorders><w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="80" w:type="dxa"/><w:left w:w="120" w:type="dxa"/><w:bottom w:w="80" w:type="dxa"/><w:right w:w="120" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="${colWidths[0]}"/><w:gridCol w:w="${colWidths[1]}"/><w:gridCol w:w="${colWidths[2]}"/><w:gridCol w:w="${colWidths[3]}"/><w:gridCol w:w="${colWidths[4]}"/><w:gridCol w:w="${colWidths[5]}"/></w:tblGrid>${headerXml}${rowsXml}</w:tbl>`;
+  return `<w:tbl><w:tblPr><w:tblW w:w="8480" w:type="dxa"/><w:jc w:val="center"/><w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:left w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:right w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="auto"/></w:tblBorders><w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="70" w:type="dxa"/><w:left w:w="90" w:type="dxa"/><w:bottom w:w="70" w:type="dxa"/><w:right w:w="90" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="${colWidths[0]}"/><w:gridCol w:w="${colWidths[1]}"/><w:gridCol w:w="${colWidths[2]}"/><w:gridCol w:w="${colWidths[3]}"/><w:gridCol w:w="${colWidths[4]}"/><w:gridCol w:w="${colWidths[5]}"/></w:tblGrid>${headerXml}${rowsXml}</w:tbl>`;
 }
 
 /**
@@ -180,15 +420,15 @@ function createVulnTable(vulnerabilities: VulnerabilityItem[]): string {
 async function getImageBytes(urlOrData: string): Promise<Uint8Array | null> {
   if (!urlOrData) return null;
   if (urlOrData.startsWith('data:')) {
-    const base64Data = urlOrData.replace(/^data:image\/[a-zA-Z]+;base64,/, '');
-    const binaryStr = typeof atob === 'function' ? atob(base64Data) : Buffer.from(base64Data, 'base64').toString('binary');
+    const base64Data = urlOrData.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+    const binaryStr =
+      typeof atob === 'function' ? atob(base64Data) : Buffer.from(base64Data, 'base64').toString('binary');
     const bytes = new Uint8Array(binaryStr.length);
     for (let i = 0; i < binaryStr.length; i++) {
       bytes[i] = binaryStr.charCodeAt(i);
     }
     return bytes;
   }
-  // If in Node.js environment
   if (typeof process !== 'undefined' && process.cwd) {
     try {
       const fs = await import('fs');
@@ -209,7 +449,6 @@ async function getImageBytes(urlOrData: string): Promise<Uint8Array | null> {
       // ignore
     }
   }
-  // If in browser or fetch available
   if (typeof fetch === 'function') {
     try {
       const resp = await fetch(urlOrData);
@@ -225,73 +464,120 @@ async function getImageBytes(urlOrData: string): Promise<Uint8Array | null> {
 }
 
 /**
- * Creates inline drawing for screenshot with caption
+ * Creates inline drawing for screenshot with sharp aspect-ratio-preserved sizing and caption
  */
-function createScreenshotDrawing(rId: string, docPrId: number, caption: string, widthPx: number = 540, heightPx: number = 280): string {
-  // 1 pixel = 9525 EMU
+function createScreenshotDrawing(
+  rId: string,
+  docPrId: number,
+  caption: string,
+  widthPx: number,
+  heightPx: number
+): string {
   const widthEmu = Math.round(widthPx * 9525);
   const heightEmu = Math.round(heightPx * 9525);
 
-  const drawingXml = `<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="140" w:after="80"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${widthEmu}" cy="${heightEmu}"/><wp:effectExtent l="0" t="0" r="8255" b="8255"/><wp:docPr id="${docPrId}" name="Screenshot ${docPrId}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="${docPrId}" name=""/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${rId}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${widthEmu}" cy="${heightEmu}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`;
+  const drawingXml = `<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="100" w:after="60"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${widthEmu}" cy="${heightEmu}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="${docPrId}" name="Screenshot ${docPrId}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="${docPrId}" name=""/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${rId}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${widthEmu}" cy="${heightEmu}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`;
 
-  const captionXml = `<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:after="160"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:i/><w:sz w:val="20"/><w:szCs w:val="20"/><w:color w:val="595959"/></w:rPr><w:t xml:space="preserve">${escapeXml(caption)}</w:t></w:r></w:p>`;
+  const captionXml = `<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="0" w:after="140"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="20"/><w:szCs w:val="20"/><w:color w:val="333333"/></w:rPr><w:t xml:space="preserve">${escapeXml(caption)}</w:t></w:r></w:p>`;
 
   return drawingXml + captionXml;
 }
 
+function buildTocItemXml(numLabel: string, title: string, anchor: string, pageNum: string = '2'): string {
+  return `<w:p><w:pPr><w:pStyle w:val="TOC2"/><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="9062"/></w:tabs><w:ind w:left="220"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:pPr><w:hyperlink w:anchor="${anchor}" w:history="1"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/></w:rPr><w:t xml:space="preserve">${escapeXml(`${numLabel} ${title}`)}</w:t></w:r><w:r><w:tab/><w:fldChar w:fldCharType="begin"/><w:instrText xml:space="preserve"> PAGEREF ${anchor} \\h </w:instrText><w:fldChar w:fldCharType="separate"/><w:t>${escapeXml(pageNum)}</w:t><w:fldChar w:fldCharType="end"/></w:r></w:hyperlink></w:p>`;
+}
+
 /**
- * Builds dynamic Table of Contents entries XML
+ * Builds dynamic Table of Contents entries XML matching the 7-section format
  */
 function buildTocEntriesXml(vulnerabilities: VulnerabilityItem[]): string {
-  // Standard TOC headers in CSIRT template:
-  // Notifikasi Kerentanan
-  // 1. Ringkasan Eksekutif
-  // 2. Kerentanan
-  // 3. PoC
-  //   3.1 ...
-  //   3.2 ...
-  // 4. Dampak
-  // 5. Simpulan
-  // 6. Rekomendasi
-
   let xml = '';
 
-  // Item: Notifikasi Kerentanan (includes TOC field instruction start)
-  xml += `<w:p><w:pPr><w:pStyle w:val="TOC1"/><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="9062"/></w:tabs><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/></w:rPr><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/></w:rPr><w:instrText xml:space="preserve"> TOC \\o "1-3" \\h \\z \\u </w:instrText></w:r><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/></w:rPr><w:fldChar w:fldCharType="separate"/></w:r><w:hyperlink w:anchor="_Toc1" w:history="1"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/></w:rPr><w:t>Notifikasi Kerentanan</w:t></w:r><w:r><w:tab/><w:fldChar w:fldCharType="begin"/><w:instrText xml:space="preserve"> PAGEREF _Toc1 \\h </w:instrText><w:fldChar w:fldCharType="separate"/><w:t>2</w:t><w:fldChar w:fldCharType="end"/></w:r></w:hyperlink></w:p>`;
+  xml += `<w:p><w:pPr><w:pStyle w:val="TOC1"/><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="9062"/></w:tabs><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/></w:rPr><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/></w:rPr><w:instrText xml:space="preserve"> TOC \\o "1-3" \\h \\z \\u </w:instrText></w:r><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/></w:rPr><w:fldChar w:fldCharType="separate"/></w:r><w:hyperlink w:anchor="_Toc1" w:history="1"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/></w:rPr><w:t>Notifikasi Kerentanan</w:t></w:r><w:r><w:tab/><w:fldChar w:fldCharType="begin"/><w:instrText xml:space="preserve"> PAGEREF _Toc1 \\h </w:instrText><w:fldChar w:fldCharType="separate"/><w:t>2</w:t><w:fldChar w:fldCharType="end"/></w:r></w:hyperlink></w:p>`;
 
-  // 1. Ringkasan Eksekutif
-  xml += `<w:p><w:pPr><w:pStyle w:val="TOC2"/><w:tabs><w:tab w:val="left" w:pos="960"/><w:tab w:val="right" w:leader="dot" w:pos="9062"/></w:tabs><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr></w:pPr><w:hyperlink w:anchor="_Toc2" w:history="1"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/></w:rPr><w:t>1.</w:t></w:r><w:r><w:tab/></w:r><w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/></w:rPr><w:t>Ringkasan Eksekutif</w:t></w:r><w:r><w:tab/><w:fldChar w:fldCharType="begin"/><w:instrText xml:space="preserve"> PAGEREF _Toc2 \\h </w:instrText><w:fldChar w:fldCharType="separate"/><w:t>2</w:t><w:fldChar w:fldCharType="end"/></w:r></w:hyperlink></w:p>`;
+  xml += buildTocItemXml('1.', 'Ringkasan Eksekutif', '_Toc2', '2');
+  xml += buildTocItemXml('2.', 'Kerentanan', '_Toc3', '2');
+  xml += buildTocItemXml('3.', 'PoC', '_Toc4', '3');
 
-  // 2. Kerentanan
-  xml += `<w:p><w:pPr><w:pStyle w:val="TOC2"/><w:tabs><w:tab w:val="left" w:pos="960"/><w:tab w:val="right" w:leader="dot" w:pos="9062"/></w:tabs><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr></w:pPr><w:hyperlink w:anchor="_Toc3" w:history="1"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/></w:rPr><w:t>2.</w:t></w:r><w:r><w:tab/></w:r><w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/></w:rPr><w:t>Kerentanan</w:t></w:r><w:r><w:tab/><w:fldChar w:fldCharType="begin"/><w:instrText xml:space="preserve"> PAGEREF _Toc3 \\h </w:instrText><w:fldChar w:fldCharType="separate"/><w:t>2</w:t><w:fldChar w:fldCharType="end"/></w:r></w:hyperlink></w:p>`;
-
-  // 3. PoC
-  xml += `<w:p><w:pPr><w:pStyle w:val="TOC2"/><w:tabs><w:tab w:val="left" w:pos="960"/><w:tab w:val="right" w:leader="dot" w:pos="9062"/></w:tabs><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr></w:pPr><w:hyperlink w:anchor="_Toc4" w:history="1"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/></w:rPr><w:t>3.</w:t></w:r><w:r><w:tab/></w:r><w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/></w:rPr><w:t>PoC</w:t></w:r><w:r><w:tab/><w:fldChar w:fldCharType="begin"/><w:instrText xml:space="preserve"> PAGEREF _Toc4 \\h </w:instrText><w:fldChar w:fldCharType="separate"/><w:t>2</w:t><w:fldChar w:fldCharType="end"/></w:r></w:hyperlink></w:p>`;
-
-  // 3.1, 3.2 ... Sub-items (Bolded as requested in Gambar 1)
   vulnerabilities.forEach((v, idx) => {
-    const subNum = `3.${idx + 1}`;
+    const subNum = `3.${idx + 1}.`;
     const bmId = 40 + idx;
-    xml += `<w:p><w:pPr><w:pStyle w:val="TOC3"/><w:tabs><w:tab w:val="left" w:pos="1440"/><w:tab w:val="right" w:leader="dot" w:pos="9062"/></w:tabs><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:bCs/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr></w:pPr><w:hyperlink w:anchor="_Toc${bmId}" w:history="1"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:bCs/></w:rPr><w:t>${subNum}</w:t></w:r><w:r><w:rPr><w:b/><w:bCs/></w:rPr><w:tab/></w:r><w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:bCs/></w:rPr><w:t>${escapeXml(v.name)}</w:t></w:r><w:r><w:tab/><w:fldChar w:fldCharType="begin"/><w:instrText xml:space="preserve"> PAGEREF _Toc${bmId} \\h </w:instrText><w:fldChar w:fldCharType="separate"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:bCs/></w:rPr><w:t>3</w:t><w:fldChar w:fldCharType="end"/></w:r></w:hyperlink></w:p>`;
+    const estPage = String(3 + Math.floor(idx / 2));
+    xml += `<w:p><w:pPr><w:pStyle w:val="TOC3"/><w:tabs><w:tab w:val="left" w:pos="1200"/><w:tab w:val="right" w:leader="dot" w:pos="9062"/></w:tabs><w:ind w:left="520"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:pPr><w:hyperlink w:anchor="_Toc${bmId}" w:history="1"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:bCs/></w:rPr><w:t>${escapeXml(subNum)}</w:t></w:r><w:r><w:rPr><w:b/><w:bCs/></w:rPr><w:tab/></w:r><w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:bCs/></w:rPr><w:t>${escapeXml(v.name)}</w:t></w:r><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b w:val="0"/><w:bCs w:val="0"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr><w:tab/><w:fldChar w:fldCharType="begin"/><w:instrText xml:space="preserve"> PAGEREF _Toc${bmId} \\h </w:instrText><w:fldChar w:fldCharType="separate"/><w:t>${estPage}</w:t><w:fldChar w:fldCharType="end"/></w:r></w:hyperlink></w:p>`;
   });
 
-  // 4. Dampak
-  xml += `<w:p><w:pPr><w:pStyle w:val="TOC2"/><w:tabs><w:tab w:val="left" w:pos="960"/><w:tab w:val="right" w:leader="dot" w:pos="9062"/></w:tabs><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr></w:pPr><w:hyperlink w:anchor="_Toc5" w:history="1"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/></w:rPr><w:t>4.</w:t></w:r><w:r><w:tab/></w:r><w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/></w:rPr><w:t>Dampak</w:t></w:r><w:r><w:tab/><w:fldChar w:fldCharType="begin"/><w:instrText xml:space="preserve"> PAGEREF _Toc5 \\h </w:instrText><w:fldChar w:fldCharType="separate"/><w:t>4</w:t><w:fldChar w:fldCharType="end"/></w:r></w:hyperlink></w:p>`;
+  const tailStartPage = 3 + Math.ceil(vulnerabilities.length / 2);
+  xml += buildTocItemXml('4.', 'Dampak', '_Toc5', String(tailStartPage));
+  xml += buildTocItemXml('5.', 'Rekomendasi', '_Toc6', String(tailStartPage + 1));
+  xml += buildTocItemXml('6.', 'Kesimpulan', '_Toc7', String(tailStartPage + 2));
+  xml += buildTocItemXml('7.', 'Sumber Laporan', '_Toc8', String(tailStartPage + 2));
 
-  // 5. Simpulan
-  xml += `<w:p><w:pPr><w:pStyle w:val="TOC2"/><w:tabs><w:tab w:val="left" w:pos="960"/><w:tab w:val="right" w:leader="dot" w:pos="9062"/></w:tabs><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr></w:pPr><w:hyperlink w:anchor="_Toc6" w:history="1"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/></w:rPr><w:t>5.</w:t></w:r><w:r><w:tab/></w:r><w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/></w:rPr><w:t>Simpulan</w:t></w:r><w:r><w:tab/><w:fldChar w:fldCharType="begin"/><w:instrText xml:space="preserve"> PAGEREF _Toc6 \\h </w:instrText><w:fldChar w:fldCharType="separate"/><w:t>5</w:t><w:fldChar w:fldCharType="end"/></w:r></w:hyperlink></w:p>`;
-
-  // 6. Rekomendasi
-  xml += `<w:p><w:pPr><w:pStyle w:val="TOC2"/><w:tabs><w:tab w:val="left" w:pos="960"/><w:tab w:val="right" w:leader="dot" w:pos="9062"/></w:tabs><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr></w:pPr><w:hyperlink w:anchor="_Toc7" w:history="1"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/></w:rPr><w:t>6.</w:t></w:r><w:r><w:tab/></w:r><w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/></w:rPr><w:t>Rekomendasi</w:t></w:r><w:r><w:tab/><w:fldChar w:fldCharType="begin"/><w:instrText xml:space="preserve"> PAGEREF _Toc7 \\h </w:instrText><w:fldChar w:fldCharType="separate"/><w:t>5</w:t><w:fldChar w:fldCharType="end"/></w:r></w:hyperlink></w:p>`;
-
-  // Closing field instruction tag for the TOC field
   xml += `<w:p><w:pPr><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:bCs/></w:rPr><w:fldChar w:fldCharType="end"/></w:r></w:p>`;
 
   return xml;
 }
 
 /**
- * Main generator: transforms template.docx into a complete official Kemenkes CSIRT report
+ * Helper to resolve short/medium/long recommendations for a vulnerability with backward compatibility
+ */
+function resolveTermRecommendations(v: VulnerabilityItem): {
+  short: string;
+  medium: string;
+  long: string;
+} {
+  const legacy = (v.recommendations || [])
+    .map(r => sanitizeRichText(r).replace(/^\d+[\.\)\-]\s*/, '').trim())
+    .filter(Boolean);
+  const shortRec =
+    sanitizeRichText(v.recommendationsShort || '') ||
+    legacy[0] ||
+    `Melakukan perbaikan segera dan membatasi akses sementara pada endpoint ${v.path || '/'} untuk mencegah eksploitasi kerentanan ${v.name}.`;
+  const mediumRec =
+    sanitizeRichText(v.recommendationsMedium || '') ||
+    legacy[1] ||
+    `Menerapkan perbaikan menyeluruh pada validasi input, otorisasi, serta konfigurasi keamanan terkait temuan ${v.name}.`;
+  const longRec =
+    sanitizeRichText(v.recommendationsLong || '') ||
+    (legacy.length > 2 ? legacy.slice(2).join(' ') : '') ||
+    `Menerapkan standar Secure Coding serta melakukan audit keamanan kode dan pengujian keamanan aplikasi secara berkala.`;
+
+  return {
+    short: shortRec.replace(/^\d+[\.\)\-]\s*/, '').trim(),
+    medium: mediumRec.replace(/^\d+[\.\)\-]\s*/, '').trim(),
+    long: longRec.replace(/^\d+[\.\)\-]\s*/, '').trim()
+  };
+}
+
+/**
+ * Helper to join vulnerability names cleanly in Indonesian ("A", "A dan B", "A, B, dan C")
+ */
+function joinIndonesianList(items: string[]): string {
+  const clean = items.map(s => s.trim()).filter(Boolean);
+  if (clean.length === 0) return '';
+  if (clean.length === 1) return clean[0];
+  if (clean.length === 2) return `${clean[0]} dan ${clean[1]}`;
+  return `${clean.slice(0, -1).join(', ')} dan ${clean[clean.length - 1]}`;
+}
+
+/**
+ * Auto-bold exact vulnerability names inside a paragraph without double-wrapping existing **...**
+ */
+function boldVulnNames(text: string, vulnNames: string[]): string {
+  let result = text;
+  const sorted = [...vulnNames].filter(Boolean).sort((a, b) => b.length - a.length);
+  for (const name of sorted) {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // Skip matches already inside **...**
+    result = result.replace(new RegExp(`(\\*\\*[^*]*\\*\\*)|(${escaped})`, 'gi'), (m, alreadyBold, plain) => {
+      if (alreadyBold) return alreadyBold;
+      return `**${plain}**`;
+    });
+  }
+  return result;
+}
+
+/**
+ * Main generator: transforms Template Notifikasi Report (1).docx into a complete official Kemenkes CSIRT report
  */
 export async function generateOfficialDocxFromTemplate(
   baseTemplateBuffer: ArrayBuffer | Uint8Array,
@@ -302,37 +588,41 @@ export async function generateOfficialDocxFromTemplate(
   let docXml = await zip.file('word/document.xml')!.async('text');
   let relsXml = await zip.file('word/_rels/document.xml.rels')!.async('text');
   let headerXml = zip.file('word/header1.xml') ? await zip.file('word/header1.xml')!.async('text') : '';
+  const numberingXmlRaw = zip.file('word/numbering.xml')
+    ? await zip.file('word/numbering.xml')!.async('text')
+    : '';
+  const numberingAlloc = numberingXmlRaw ? createNumberingAllocator(numberingXmlRaw) : null;
 
-  // 1. UPDATE COVER PAGE:
-  // The template has 4 text boxes in the cover: Date, DocNum, AppName, TLP
+  // 1. UPDATE COVER PAGE (4 text boxes: Date, DocNum, AppName, TLP)
   const rawData: any = data || {};
   const metaObj = rawData.meta || {};
+  const vulnerabilities: VulnerabilityItem[] = Array.isArray(rawData.vulnerabilities) ? rawData.vulnerabilities : [];
   const appName = rawData.appName || metaObj.appName || 'Aplikasi Target';
   const appDisplayName = appName.startsWith('Aplikasi ') ? appName : `Aplikasi ${appName}`;
+  const cleanTargetUrl = (rawData.targetUrl || metaObj.targetUrl || 'target.kemkes.go.id').replace(/[()]/g, '').trim();
   const targetDate = rawData.date || metaObj.reportDate || metaObj.date || '24 September 2026';
-  const targetDocNum = rawData.docNumber || metaObj.docNumber || '62A.NR.092026';
+  const targetDocNum = rawData.docNumber || metaObj.docNumber || '86A.NR.122026';
   const targetTlp = rawData.tlp || metaObj.tlp || 'TLP : AMBER';
+  const reportSource = sanitizeRichText(rawData.reportSource || metaObj.reportSource || '') || DEFAULT_REPORT_SOURCE;
 
-  // Replace textboxes in cover:
   let txbxCount = 0;
   docXml = docXml.replace(/<wps:txbx>[\s\S]*?<\/wps:txbx>/g, (match) => {
     txbxCount++;
-    if (txbxCount === 1) { // Date
+    if (txbxCount === 1) {
       return `<wps:txbx><w:txbxContent><w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto"/><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:bCs/><w:color w:val="4472C4" w:themeColor="accent1"/><w:sz w:val="48"/><w:szCs w:val="48"/><w14:shadow w14:blurRad="38100" w14:dist="19050" w14:dir="2700000" w14:sx="100000" w14:sy="100000" w14:kx="0" w14:ky="0" w14:algn="tl"><w14:schemeClr w14:val="dk1"><w14:alpha w14:val="60000"/></w14:schemeClr></w14:shadow><w14:textOutline w14:w="0" w14:cap="flat" w14:cmpd="sng" w14:algn="ctr"><w14:noFill/><w14:prstDash w14:val="solid"/><w14:round/></w14:textOutline></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:bCs/><w:color w:val="4472C4" w:themeColor="accent1"/><w:sz w:val="48"/><w:szCs w:val="48"/><w14:shadow w14:blurRad="38100" w14:dist="19050" w14:dir="2700000" w14:sx="100000" w14:sy="100000" w14:kx="0" w14:ky="0" w14:algn="tl"><w14:schemeClr w14:val="dk1"><w14:alpha w14:val="60000"/></w14:schemeClr></w14:shadow><w14:textOutline w14:w="0" w14:cap="flat" w14:cmpd="sng" w14:algn="ctr"><w14:noFill/><w14:prstDash w14:val="solid"/><w14:round/></w14:textOutline></w:rPr><w:t>${escapeXml(targetDate)}</w:t></w:r></w:p></w:txbxContent></wps:txbx>`;
     }
-    if (txbxCount === 2) { // DocNum
+    if (txbxCount === 2) {
       return `<wps:txbx><w:txbxContent><w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto"/><w:jc w:val="left"/><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:bCs/><w:color w:val="4472C4" w:themeColor="accent1"/><w:sz w:val="48"/><w:szCs w:val="48"/><w14:shadow w14:blurRad="38100" w14:dist="19050" w14:dir="2700000" w14:sx="100000" w14:sy="100000" w14:kx="0" w14:ky="0" w14:algn="tl"><w14:schemeClr w14:val="dk1"><w14:alpha w14:val="60000"/></w14:schemeClr></w14:shadow><w14:textOutline w14:w="0" w14:cap="flat" w14:cmpd="sng" w14:algn="ctr"><w14:noFill/><w14:prstDash w14:val="solid"/><w14:round/></w14:textOutline></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:bCs/><w:color w:val="4472C4" w:themeColor="accent1"/><w:sz w:val="48"/><w:szCs w:val="48"/><w14:shadow w14:blurRad="38100" w14:dist="19050" w14:dir="2700000" w14:sx="100000" w14:sy="100000" w14:kx="0" w14:ky="0" w14:algn="tl"><w14:schemeClr w14:val="dk1"><w14:alpha w14:val="60000"/></w14:schemeClr></w14:shadow><w14:textOutline w14:w="0" w14:cap="flat" w14:cmpd="sng" w14:algn="ctr"><w14:noFill/><w14:prstDash w14:val="solid"/><w14:round/></w14:textOutline></w:rPr><w:t>${escapeXml(targetDocNum)}</w:t></w:r></w:p></w:txbxContent></wps:txbx>`;
     }
-    if (txbxCount === 3) { // AppName
+    if (txbxCount === 3) {
       return `<wps:txbx><w:txbxContent><w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto"/><w:jc w:val="left"/><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:bCs/><w:color w:val="4472C4" w:themeColor="accent1"/><w:sz w:val="48"/><w:szCs w:val="48"/><w14:shadow w14:blurRad="38100" w14:dist="19050" w14:dir="2700000" w14:sx="100000" w14:sy="100000" w14:kx="0" w14:ky="0" w14:algn="tl"><w14:schemeClr w14:val="dk1"><w14:alpha w14:val="60000"/></w14:schemeClr></w14:shadow><w14:textOutline w14:w="0" w14:cap="flat" w14:cmpd="sng" w14:algn="ctr"><w14:noFill/><w14:prstDash w14:val="solid"/><w14:round/></w14:textOutline></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:bCs/><w:color w:val="4472C4" w:themeColor="accent1"/><w:sz w:val="48"/><w:szCs w:val="48"/><w14:shadow w14:blurRad="38100" w14:dist="19050" w14:dir="2700000" w14:sx="100000" w14:sy="100000" w14:kx="0" w14:ky="0" w14:algn="tl"><w14:schemeClr w14:val="dk1"><w14:alpha w14:val="60000"/></w14:schemeClr></w14:shadow><w14:textOutline w14:w="0" w14:cap="flat" w14:cmpd="sng" w14:algn="ctr"><w14:noFill/><w14:prstDash w14:val="solid"/><w14:round/></w14:textOutline></w:rPr><w:t>${escapeXml(appDisplayName)}</w:t></w:r></w:p></w:txbxContent></wps:txbx>`;
     }
-    if (txbxCount === 4) { // TLP
+    if (txbxCount === 4) {
       return `<wps:txbx><w:txbxContent><w:p><w:pPr><w:rPr><w:b/><w:color w:val="FFBF00"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:color w:val="FFBF00"/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>${escapeXml(targetTlp)}</w:t></w:r></w:p></w:txbxContent></wps:txbx>`;
     }
     return match;
   });
 
-  // Also replace v:textbox fallbacks in cover
   let vCount = 0;
   docXml = docXml.replace(/<v:textbox[\s\S]*?<\/v:textbox>/g, (match) => {
     vCount++;
@@ -351,52 +641,37 @@ export async function generateOfficialDocxFromTemplate(
     return match;
   });
 
-  // Replace TLP in header
   if (headerXml) {
     headerXml = headerXml.replace(/TLP : AMBER/g, escapeXml(targetTlp));
     zip.file('word/header1.xml', headerXml);
   }
 
-  // 2. LOCATE DOCUMENT SECTIONS
-  // Cover ends at </w:sdt>
+  // 2. LOCATE & REPLACE TABLE OF CONTENTS (DAFTAR ISI)
   const tocStart = docXml.indexOf('Daftar Isi');
   if (tocStart === -1) {
     throw new Error('Could not find "Daftar Isi" section in template');
   }
 
-  // Page break after TOC
-  const pageBreakAfterToc = docXml.indexOf('w:type="page"', tocStart);
-  const endOfTocP = docXml.indexOf('</w:p>', pageBreakAfterToc) + 6;
-  const sectPrIdx = docXml.lastIndexOf('<w:sectPr');
-
-  if (endOfTocP === -1 || sectPrIdx === -1) {
-    throw new Error('Could not locate body boundaries in template');
-  }
-
-  // 3. REGENERATE TABLE OF CONTENTS (DAFTAR ISI)
-  // In OpenXML, the Table of Contents is inside a Structured Document Tag:
-  // <w:sdt><w:sdtContent><w:p>...Daftar Isi...</w:p> ...TOC entries... </w:sdtContent></w:sdt>
   const tocHeadingP = docXml.lastIndexOf('<w:p', tocStart);
   const endOfTocHeadingP = docXml.indexOf('</w:p>', tocHeadingP) + 6;
-
-  // The TOC entries end at </w:sdtContent>
   const sdtContentEnd = docXml.indexOf('</w:sdtContent>', endOfTocHeadingP);
   if (sdtContentEnd === -1) {
     throw new Error('Could not find </w:sdtContent> closing tag in template');
   }
 
-  const beforeTocEntries = docXml.substring(0, endOfTocHeadingP);
-  const afterTocEntries = docXml.substring(sdtContentEnd);
+  docXml = docXml.substring(0, endOfTocHeadingP) + buildTocEntriesXml(vulnerabilities) + docXml.substring(sdtContentEnd);
 
-  const newTocXml = buildTocEntriesXml(data.vulnerabilities);
-  docXml = beforeTocEntries + newTocXml + afterTocEntries;
-
-  // Recalculate body start after TOC replacement
   const newPageBreakAfterToc = docXml.indexOf('w:type="page"', docXml.indexOf('Daftar Isi'));
+  if (newPageBreakAfterToc === -1) {
+    throw new Error('Could not locate page break after Daftar Isi in template');
+  }
   const newEndOfTocP = docXml.indexOf('</w:p>', newPageBreakAfterToc) + 6;
   const newSectPrIdx = docXml.lastIndexOf('<w:sectPr');
+  if (newEndOfTocP === -1 || newSectPrIdx === -1) {
+    throw new Error('Could not locate body boundaries in template');
+  }
 
-  // 4. PREPARE RELATIONSHIPS & SCREENSHOTS FOR SECTION 3 (PoC)
+  // 3. PREPARE RELATIONSHIPS & SCREENSHOTS
   let maxRId = 15;
   const rIdMatches = relsXml.match(/Id="rId(\d+)"/g) || [];
   for (const m of rIdMatches) {
@@ -407,66 +682,83 @@ export async function generateOfficialDocxFromTemplate(
   let nextDocPrId = 3000;
   const imageRelsToAdd: string[] = [];
 
-  // 5. ASSEMBLE BODY XML
+  // 4. ASSEMBLE BODY XML (MATCHING 86. Notifikasi Report - Aplikasi Sirs.docx)
   let bodyXml = '';
+  const vulnNames = vulnerabilities.map(v => v.name);
+  const vulnListNames = joinIndonesianList(vulnNames);
 
-  // Page 3 Document Header:
-  // Heading 1: Notifikasi Kerentanan
-  // Paragraph: [Nama Aplikasi]
+  // Page 2 Document Header
   bodyXml += `<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:color w:val="auto"/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr></w:pPr><w:bookmarkStart w:id="1" w:name="_Toc1"/><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:color w:val="auto"/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:lastRenderedPageBreak/><w:t>Notifikasi Kerentanan</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>`;
-  bodyXml += `<w:p><w:pPr><w:spacing w:after="160"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/></w:rPr><w:t xml:space="preserve">${escapeXml(appDisplayName)}</w:t></w:r></w:p>`;
+  bodyXml += `<w:p><w:pPr><w:spacing w:after="120"/><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:b/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr><w:t xml:space="preserve">${escapeXml(appDisplayName)}</w:t></w:r></w:p>`;
 
   // 1. Ringkasan Eksekutif
   bodyXml += createRibbonHeader('Ringkasan Eksekutif', 2, 0, '1.');
-  const execSummary = data.executiveSummary || `Terdeteksi adanya beberapa potensi kerentanan yaitu **${data.vulnerabilities.map(v => v.name).join(' dan ')}** pada aplikasi ${appDisplayName} (**${data.targetUrl || 'target.kemkes.go.id'}**). Temuan ini teridentifikasi selama pengujian keamanan sistem dan memerlukan penanganan serta mitigasi segera guna mencegah potensi kompromi akun, eskalasi serangan, atau pengungkapan data secara tidak sah.`;
-  const vulnNames = data.vulnerabilities.map(v => v.name);
-  execSummary.split('\n\n').forEach(p => {
-    let pText = p.trim();
-    if (!pText) return;
-    // Auto bold vulnerability name and domain name in the introductory sentence if not already formatted with **
-    if (pText.includes('Terdeteksi adanya beberapa potensi kerentanan') || pText.includes('potensi kerentanan yaitu')) {
-      vulnNames.forEach(name => {
-        if (name && !pText.includes(`**${name}**`)) {
-          pText = pText.split(name).join(`**${name}**`);
-        }
-      });
-      if (data.targetUrl) {
-        const cleanUrl = data.targetUrl.replace(/[\(\)]/g, '').trim();
-        if (cleanUrl && !pText.includes(`**${cleanUrl}**`)) {
-          pText = pText.split(cleanUrl).join(`**${cleanUrl}**`);
-        }
+  const defaultExecSummary = [
+    `Terdeteksi adanya beberapa potensi kerentanan yaitu **${vulnListNames}** pada ${appDisplayName.toLowerCase()} (${cleanTargetUrl}).`,
+    ...vulnerabilities.map(v => {
+      const desc = sanitizeRichText(v.techDescription || '');
+      const shortRec = resolveTermRecommendations(v).short;
+      if (desc) {
+        const prefix = desc.toLowerCase().includes(v.name.toLowerCase()) ? desc : `Kerentanan **${v.name}** ${desc}`;
+        return `${prefix} Disarankan agar pengelola aplikasi segera melakukan mitigasi, termasuk ${shortRec.charAt(0).toLowerCase() + shortRec.slice(1)}`;
       }
-    }
-    bodyXml += createPara(pText);
+      return `Kerentanan **${v.name}** terjadi pada endpoint ${v.path || '/'} dengan tingkat risiko ${v.severity} (${v.owasp || 'OWASP'}). Kondisi ini berpotensi dimanfaatkan oleh pihak yang tidak berwenang untuk mengakses atau memanipulasi sistem maupun data internal. Disarankan agar pengelola aplikasi segera menerapkan perbaikan sesuai rekomendasi pada laporan ini.`;
+    })
+  ].join('\n\n');
+
+  const rawExecParas = splitParagraphs(data.executiveSummary || '');
+  const execParas = rawExecParas.length > 0 ? rawExecParas : splitParagraphs(defaultExecSummary);
+
+  execParas.forEach((pText, idx) => {
+    const formatted = boldVulnNames(pText, vulnNames);
+    bodyXml += createPara(formatted, {
+      spacingBefore: idx === 0 ? 80 : 0,
+      spacingAfter: 160,
+      line: 276
+    });
   });
 
   // 2. Kerentanan
   bodyXml += createRibbonHeader('Kerentanan', 3, 0, '2.');
-  const vulnListNames = data.vulnerabilities.map(v => v.name).join(' dan ');
-  bodyXml += createPara(`Berikut endpoint atau path ${appDisplayName} yang rentan terhadap ${vulnListNames}.`);
-  bodyXml += createVulnTable(data.vulnerabilities);
-  bodyXml += createPara('', { spacingAfter: 120 }); // spacing
+  bodyXml += createPara(
+    `Berikut endpoint atau path ${appDisplayName} yang rentan terhadap ${vulnListNames}.`,
+    { spacingAfter: 120, line: 276 }
+  );
+  bodyXml += createVulnTable(vulnerabilities);
+  bodyXml += createPara('', { spacingAfter: 60, line: 200 });
 
-  // 3. PoC (Proof of Concept)
+  // 3. PoC
   bodyXml += createRibbonHeader('PoC', 4, 0, '3.');
 
-  // Vulnerability subsections
-  for (let vIdx = 0; vIdx < data.vulnerabilities.length; vIdx++) {
-    const v = data.vulnerabilities[vIdx];
-    const subNum = `3.${vIdx + 1}`;
+  // All per-vulnerability root-cause paragraphs right under "3. PoC" before sub-ribbon 3.1.
+  for (const v of vulnerabilities) {
+    const descParas = splitParagraphs(v.techDescription || '');
+    if (descParas.length === 0) continue;
+    descParas.forEach((p, pIdx) => {
+      let text = p;
+      // Ensure the opening paragraph explicitly identifies the vulnerability by name (matching Sirs reference)
+      if (pIdx === 0 && v.name && !text.toLowerCase().includes(v.name.toLowerCase())) {
+        const lowerStart = text.charAt(0).toLowerCase() + text.slice(1);
+        if (/^kerentanan\s+ini\b/i.test(text)) {
+          text = text.replace(/^kerentanan\s+ini\b/i, `Kerentanan ${v.name}`);
+        } else {
+          text = `Kerentanan ${v.name}. ${text.charAt(0).toUpperCase() + lowerStart.slice(1)}`;
+        }
+      }
+      bodyXml += createPara(text, { spacingBefore: 0, spacingAfter: 140, line: 276 });
+    });
+  }
+
+  // Numbered sub-ribbons 3.1., 3.2., ... with sharp aspect-ratio-preserved screenshots + captions + validation narrative
+  for (let vIdx = 0; vIdx < vulnerabilities.length; vIdx++) {
+    const v = vulnerabilities[vIdx];
+    const subNum = `3.${vIdx + 1}.`;
     const bmId = 40 + vIdx;
 
-    // Technical Description / intro before sub-ribbon (flush left at ruler 0)
-    if (v.techDescription) {
-      v.techDescription.split('\n\n').forEach(p => {
-        if (p.trim()) bodyXml += createPara(p.trim());
-      });
-    }
-
-    // Subheading ribbon with vulnerability name (e.g. 3.1 Directory Listing)
     bodyXml += createRibbonHeader(v.name, bmId, 1, subNum);
 
-    // Embed Screenshot Images
+    const hasPerImageDescriptions = Boolean(v.images && v.images.some(img => (img.description || '').trim().length > 0));
+
     if (v.images && v.images.length > 0) {
       for (let imgIdx = 0; imgIdx < v.images.length; imgIdx++) {
         const img = v.images[imgIdx];
@@ -480,91 +772,229 @@ export async function generateOfficialDocxFromTemplate(
           maxRId++;
           nextDocPrId++;
           const curRId = `rId${maxRId}`;
-          const isJpg = img.dataUrl.includes('image/jpeg') || img.dataUrl.includes('image/jpg') || img.dataUrl.endsWith('.jpeg') || img.dataUrl.endsWith('.jpg');
+          const isJpg =
+            img.dataUrl.includes('image/jpeg') ||
+            img.dataUrl.includes('image/jpg') ||
+            img.dataUrl.endsWith('.jpeg') ||
+            img.dataUrl.endsWith('.jpg');
           const ext = isJpg ? 'jpeg' : 'png';
           const filename = `image_poc_${vIdx + 1}_${imgIdx + 1}.${ext}`;
 
-          // Save image into zip
           zip.file(`word/media/${filename}`, bytes);
-
-          // Add relationship
           imageRelsToAdd.push(
             `<Relationship Id="${curRId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/${filename}"/>`
           );
 
-          // Drawing & Caption
-          const defaultCaption = `Gambar ${subNum}.${imgIdx + 1} ${v.name} pada path ${v.path || '/'}`;
-          const capText = img.caption && img.caption.trim() ? img.caption.trim() : defaultCaption;
+          // Always prefer real natural pixel dimensions parsed from image bytes so aspect ratio is never distorted
+          const natural = getImageDimensions(bytes);
+          const fitted = fitImageDimensions(
+            natural?.width || img.width || 1280,
+            natural?.height || img.height || 720,
+            600,
+            560
+          );
 
-          bodyXml += createScreenshotDrawing(curRId, nextDocPrId, capText, img.width || 540, img.height || 280);
+          const figLabel = `Gambar 3.${vIdx + 1}.${imgIdx + 1}`;
+          const lowerVName = (v.name || '').toLowerCase();
+          let defaultCaption = `${figLabel} Tampilan respons aplikasi yang menunjukkan celah ${v.name}.`;
+          if (lowerVName.includes('directory listing') || lowerVName.includes('indexing')) {
+            defaultCaption = `${figLabel} Tampilan indeks direktori terbuka${v.path && v.path !== '/' ? ` pada ${v.path}` : ' pada web server'}.`;
+          } else if (lowerVName.includes('error') && (lowerVName.includes('sql') || lowerVName.includes('database') || lowerVName.includes('db'))) {
+            defaultCaption = `${figLabel} Tampilan Error Database pada aplikasi.`;
+          } else if (lowerVName.includes('error') || lowerVName.includes('verbose') || lowerVName.includes('stack trace')) {
+            defaultCaption = imgIdx === 0
+              ? `${figLabel} Tampilan pesan error teknis yang terekspos pada aplikasi.`
+              : `${figLabel} Tampilan detail error database dan struktur path server.`;
+          } else if (lowerVName.includes('sql') || lowerVName.includes('injection')) {
+            defaultCaption = `${figLabel} Tampilan hasil identifikasi kerentanan SQL Injection.`;
+          } else if (lowerVName.includes('xss') || lowerVName.includes('cross-site')) {
+            defaultCaption = `${figLabel} Tampilan hasil injeksi skrip XSS pada halaman aplikasi.`;
+          } else if (lowerVName.includes('source code') || lowerVName.includes('github') || lowerVName.includes('repository')) {
+            defaultCaption = `${figLabel} Tampilan repositori GitHub yang dapat diakses secara publik.`;
+          } else if (lowerVName.includes('cookie')) {
+            defaultCaption = `${figLabel} Tampilan konfigurasi atribut cookie sesi pada peramban.`;
+          }
+          const rawCap = (img.caption || '').trim();
+          const isGenericCap = !rawCap || /tampilan\s+(?:pengujian\s+temuan|bukti\s+pengujian|temuan\s+poc)/i.test(rawCap);
+          const capText = isGenericCap ? defaultCaption : rawCap;
+
+          bodyXml += createScreenshotDrawing(curRId, nextDocPrId, capText, fitted.widthPx, fitted.heightPx);
+
+          // Dedicated detailed description right underneath this specific screenshot (Labkesmas Makassar style)
+          if (img.description && img.description.trim()) {
+            splitParagraphs(img.description).forEach(descP => {
+              const cleanedDesc = descP.replace(
+                /(Gambar\s+\d+\.\d+(?:\.\d+)?)\s+Tampilan\s+(?:pengujian\s+temuan|bukti\s+pengujian|temuan\s+poc)[^.,;]*?(?=\s+(?:terlihat|dilakukan|menunjukkan|tampak|ditemukan|berhasil|ditampilkan)|[.,;]|$)/gi,
+                '$1'
+              );
+              bodyXml += createPara(cleanedDesc, { spacingBefore: 0, spacingAfter: 160, line: 276 });
+            });
+          }
         } catch (err) {
           console.warn('Failed to embed screenshot image:', err);
         }
       }
     }
 
-    // PoC Narrative (flush left at ruler 0)
-    if (v.pocNarrative) {
-      v.pocNarrative.split('\n\n').forEach(p => {
-        if (p.trim()) bodyXml += createPara(p.trim());
+    // Only render the combined pocNarrative when no per-image descriptions exist (prevents duplication)
+    if (!hasPerImageDescriptions) {
+      splitParagraphs(v.pocNarrative || '').forEach(p => {
+        const cleanedPoc = p.replace(
+          /(Gambar\s+\d+\.\d+(?:\.\d+)?)\s+Tampilan\s+(?:pengujian\s+temuan|bukti\s+pengujian|temuan\s+poc)[^.,;]*?(?=\s+(?:terlihat|dilakukan|menunjukkan|tampak|ditemukan|berhasil|ditampilkan)|[.,;]|$)/gi,
+          '$1'
+        );
+        bodyXml += createPara(cleanedPoc, { spacingBefore: 0, spacingAfter: 140, line: 276 });
       });
     }
-
-    bodyXml += createPara('', { spacingAfter: 120 });
   }
 
-  // 4. Dampak
+  // 4. Dampak (explicitly name each vulnerability matching 86. Notifikasi Report - Aplikasi Sirs.docx)
   bodyXml += createRibbonHeader('Dampak', 5, 0, '4.');
-  const overallImpact = data.overallImpact || data.vulnerabilities.map(v => v.impact).filter(Boolean).join('\n\n') || `Kerentanan yang teridentifikasi berpotensi membuka celah terhadap kerahasiaan (Confidentiality) dan integritas (Integrity) data pada aplikasi ${appDisplayName}.`;
-  overallImpact.split('\n\n').forEach(p => {
-    if (p.trim()) bodyXml += createPara(p.trim());
-  });
-
-  // 5. Simpulan
-  bodyXml += createRibbonHeader('Simpulan', 6, 0, '5.');
-  const conclusionText = data.conclusion || `Berdasarkan hasil pengujian keamanan yang telah dilakukan terhadap aplikasi ${appDisplayName} (${data.targetUrl || 'target'}), teridentifikasi kerentanan ${vulnListNames}. Temuan ini memerlukan penanganan penutupan celah keamanan dan pembaruan konfigurasi sesuai rekomendasi yang diberikan.`;
-  if (!conclusionText.trim().startsWith('Berikut kesimpulan')) {
-    bodyXml += createPara('Berikut kesimpulan dari notif insiden kerentanan ini.');
-  }
-  conclusionText.split('\n\n').forEach(p => {
-    if (p.trim()) bodyXml += createPara(p.trim());
-  });
-
-  // 6. Rekomendasi
-  bodyXml += createRibbonHeader('Rekomendasi', 7, 0, '6.');
-  bodyXml += createPara('Berikut ini adalah beberapa saran dan rekomendasi yang dapat kami berikan.');
-
-  if (data.vulnerabilities.length === 1) {
-    const v = data.vulnerabilities[0];
-    const recs = v.recommendations && v.recommendations.length > 0
-      ? v.recommendations
-      : [
-          'Mengatur hak akses agar membatasi akses ke file sensitif.',
-          'Aktifkan pembatasan akses atau nonaktifkan pengindeksan direktori pada konfigurasi webserver.'
-        ];
-    recs.forEach(r => {
-      const cleanR = r.replace(/^\d+[\.\)\-]\s*/, '');
-      bodyXml += createRecommendationItem(cleanR);
+  const hasPerVulnImpact = vulnerabilities.some(v => sanitizeRichText(v.impact || '').length > 0);
+  if (hasPerVulnImpact) {
+    vulnerabilities.forEach(v => {
+      const impParas = splitParagraphs(v.impact || '');
+      if (impParas.length === 0) {
+        bodyXml += createPara(
+          `Kerentanan ${v.name}. Kondisi ini berpotensi mengganggu kerahasiaan (Confidentiality) maupun integritas (Integrity) data serta layanan pada ${appDisplayName}.`,
+          { spacingBefore: 0, spacingAfter: 140, line: 276 }
+        );
+        return;
+      }
+      impParas.forEach((p, pIdx) => {
+        let text = p;
+        if (pIdx === 0 && v.name && !text.toLowerCase().includes(v.name.toLowerCase())) {
+          text = `Kerentanan ${v.name}. ${text}`;
+        }
+        bodyXml += createPara(text, { spacingBefore: 0, spacingAfter: 140, line: 276 });
+      });
     });
   } else {
-    data.vulnerabilities.forEach(v => {
-      bodyXml += createPara(`Rekomendasi ${v.name}`, { bold: true, spacingAfter: 80 });
-      const recs = v.recommendations && v.recommendations.length > 0 ? v.recommendations : [];
-      recs.forEach(r => {
-        const cleanR = r.replace(/^\d+[\.\)\-]\s*/, '');
-        bodyXml += createRecommendationItem(cleanR);
-      });
-      bodyXml += createPara('', { spacingAfter: 100 });
+    const overallImpact =
+      sanitizeRichText(data.overallImpact || '') ||
+      `Kerentanan yang teridentifikasi berpotensi membuka celah terhadap kerahasiaan (Confidentiality) dan integritas (Integrity) data pada ${appDisplayName}.`;
+    splitParagraphs(overallImpact).forEach(p => {
+      bodyXml += createPara(p, { spacingBefore: 0, spacingAfter: 140, line: 276 });
     });
   }
 
+  // 5. Rekomendasi (NO bold, Multiple 1.15 line spacing = 276)
+  bodyXml += createRibbonHeader('Rekomendasi', 6, 0, '5.');
+  bodyXml += createPara('Berikut ini adalah beberapa saran dan rekomendasi yang dapat kami berikan.', {
+    spacingBefore: 0,
+    spacingAfter: 100,
+    line: 276
+  });
+
+  vulnerabilities.forEach((v, vIdx) => {
+    const recNumId = numberingAlloc ? numberingAlloc.allocateNumId() : 14 + vIdx;
+    const terms = resolveTermRecommendations(v);
+
+    bodyXml += createPara(`Kerentanan ${v.name}`, {
+      bold: false,
+      spacingBefore: vIdx === 0 ? 0 : 100,
+      spacingAfter: 0,
+      line: 276
+    });
+
+    const termList = [
+      { label: 'Rekomendasi jangka pendek', detail: terms.short },
+      { label: 'Rekomendasi jangka menengah', detail: terms.medium },
+      { label: 'Rekomendasi jangka panjang', detail: terms.long }
+    ];
+
+    termList.forEach(item => {
+      bodyXml += createNumberedListItem(item.label, recNumId, {
+        bold: false,
+        spacingBefore: 0,
+        spacingAfter: 0,
+        line: 276,
+        left: 709,
+        hanging: 360
+      });
+      bodyXml += createPara(item.detail, {
+        bold: false,
+        indent: 709,
+        spacingBefore: 0,
+        spacingAfter: 40,
+        line: 276
+      });
+    });
+  });
+
+  // 6. Kesimpulan (numbered list with rich 4-sentence narrative items matching Sirs)
+  bodyXml += createRibbonHeader('Kesimpulan', 7, 0, '6.');
+  bodyXml += createPara('Berikut kesimpulan dari notifikasi kerentanan ini.', {
+    spacingBefore: 0,
+    spacingAfter: 80,
+    line: 276
+  });
+
+  const concNumId = numberingAlloc ? numberingAlloc.allocateNumId() : 10;
+  const rawConcParas = splitParagraphs(data.conclusion || '').filter(
+    s => s && !/^berikut kesimpulan/i.test(s)
+  );
+
+  const conclusionItems: string[] = [];
+  if (rawConcParas.length > 1) {
+    rawConcParas.forEach(p => conclusionItems.push(p.replace(/^\d+[\.\)]\s*/, '').trim()));
+  } else {
+    const overallConc =
+      rawConcParas[0] ||
+      `Berdasarkan hasil validasi keamanan yang telah dilakukan terhadap ${appDisplayName} (${cleanTargetUrl}), teridentifikasi Kerentanan ${vulnListNames}.`;
+    conclusionItems.push(overallConc.replace(/^\d+[\.\)]\s*/, '').trim());
+
+    vulnerabilities.forEach(v => {
+      const customItem = sanitizeRichText(v.conclusionItem || '').replace(/^\d+[\.\)]\s*/, '').trim();
+      // Only use custom item if it's already prose; otherwise build a flowing Sirs-style paragraph
+      const isTelegraphic = /\(Severity:\s*[^)]*Akar Masalah:/i.test(customItem);
+      if (customItem && !isTelegraphic) {
+        conclusionItems.push(customItem);
+      } else {
+        const terms = resolveTermRecommendations(v);
+        const firstTech = splitParagraphs(v.techDescription || '')[0] || '';
+        const firstImpact = splitParagraphs(v.impact || '')[0] || '';
+        const cleanTech = firstTech
+          ? firstTech.replace(/^Kerentanan\s+[^.]+\.\s*/i, '')
+          : `terdapat kelemahan mekanisme keamanan pada path ${v.path || '/'}.`;
+        const cleanImpact = firstImpact
+          ? firstImpact.replace(/^Kerentanan\s+[^.]+\.\s*/i, '')
+          : `berpotensi menimbulkan risiko terhadap keamanan data dan operasional aplikasi.`;
+        conclusionItems.push(
+          `Kerentanan ${v.name} dengan tingkat severity ${v.severity} pada path ${v.path || '/'} aplikasi ${cleanTargetUrl}. ${cleanTech} ${cleanImpact} Oleh karena itu, disarankan untuk segera menerapkan mitigasi seperti ${terms.short.charAt(0).toLowerCase() + terms.short.slice(1)}`
+        );
+      }
+    });
+  }
+
+  conclusionItems.forEach(item => {
+    bodyXml += createNumberedListItem(item, concNumId, {
+      bold: false,
+      spacingBefore: 0,
+      spacingAfter: 120,
+      line: 276,
+      left: 709,
+      hanging: 360
+    });
+  });
+
+  // 7. Sumber Laporan
+  bodyXml += createRibbonHeader('Sumber Laporan', 8, 0, '7.');
+  bodyXml += createPara(reportSource, { spacingBefore: 0, spacingAfter: 160, line: 276 });
+
   // CSIRT Signer Block
-  bodyXml += createPara('', { spacingAfter: 200 });
+  bodyXml += createPara('', { spacingAfter: 160, line: 240 });
   bodyXml += createSignerBlock(
-    data.signerPosition || 'Ketua Tim Kerja Penyelenggaraan Layanan Tim Tanggap Insiden Siber (CSIRT) dan Pelindungan Data Pribadi (PDP),',
+    data.signerPosition ||
+      'Ketua Tim Kerja Penyelenggaraan Layanan Tim Tanggap Insiden Siber (CSIRT) dan Pelindungan Data Pribadi (PDP),',
     '${ttd_pengirim}',
     data.signerName || 'Istiqomah, SS, MKM'
   );
+
+  // 5. INJECT UPDATED NUMBERING XML
+  if (numberingAlloc) {
+    zip.file('word/numbering.xml', numberingAlloc.getUpdatedXml());
+  }
 
   // 6. INJECT RELATIONSHIPS
   if (imageRelsToAdd.length > 0) {
@@ -580,7 +1010,6 @@ export async function generateOfficialDocxFromTemplate(
   zip.file('word/document.xml', finalDocXml);
 
   // 8. UPDATE AND SANITIZE METADATA (docProps/core.xml & docProps/app.xml)
-  // Ensure institutional CSIRT metadata and eliminate any personal email artifact
   const officialCreator = data.instansi
     ? `Tim Tanggap Insiden Siber (CSIRT) - ${data.instansi}`
     : 'Tim CSIRT Kementerian Kesehatan';
@@ -606,19 +1035,13 @@ export async function generateOfficialDocxFromTemplate(
     zip.file('docProps/app.xml', appXml);
   }
 
-  // 9. GENERATE FINAL DOCX BINARY
-  const outputBuffer = await zip.generateAsync({
+  return await zip.generateAsync({
     type: 'uint8array',
     compression: 'DEFLATE',
     compressionOptions: { level: 6 }
   });
-
-  return outputBuffer;
 }
 
-/**
- * Helper to trigger browser download of a Blob
- */
 function triggerBlobDownload(blob: Blob, filename: string): void {
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
   const url = URL.createObjectURL(blob);
@@ -634,7 +1057,7 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
 }
 
 /**
- * Browser download helper: Generates docx using the official Google Drive template and triggers download
+ * Browser download helper: Generates docx using the official template and triggers download
  */
 export async function downloadOfficialDocx(data: VulnReportData): Promise<void> {
   const cleanAppName = (data.appName || 'Aplikasi').replace(/[^a-zA-Z0-9_\-\s]/g, '').trim().replace(/\s+/g, '_');
@@ -642,7 +1065,6 @@ export async function downloadOfficialDocx(data: VulnReportData): Promise<void> 
   const filename = `${cleanDocNum}_Notifikasi_Kerentanan_${cleanAppName}.docx`;
 
   try {
-    // Attempt 1: Call server endpoint
     const response = await fetch('/api/generate-vuln-docx', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -658,7 +1080,6 @@ export async function downloadOfficialDocx(data: VulnReportData): Promise<void> 
     console.warn('Server docx generation failed, falling back to client generation:', serverErr);
   }
 
-  // Attempt 2: Client-side generation using public template
   const templateResp = await fetch('/templates/template.docx');
   if (!templateResp.ok) {
     throw new Error('Template file not found at /templates/template.docx');
@@ -670,4 +1091,3 @@ export async function downloadOfficialDocx(data: VulnReportData): Promise<void> 
   });
   triggerBlobDownload(blob, filename);
 }
-

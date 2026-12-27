@@ -33,7 +33,8 @@ import {
 } from '../utils/templateDocxEngine';
 import {
   VULN_PRESETS,
-  SAMPLE_ASPAK_REPORT
+  SAMPLE_ASPAK_REPORT,
+  DEFAULT_REPORT_SOURCE
 } from '../utils/vulnTemplates';
 
 interface VulnReportTabProps {
@@ -60,10 +61,58 @@ export default function VulnReportTab({ isAdminUnlocked = true, onLockAdmin }: V
     setTimeout(() => setNotification(null), 5000);
   };
 
+  // Sanitize stray HTML tags (<br>, <p>, <b>, <strong>) returned by AI or pasted text
+  const sanitizeRichText = (text: string) => {
+    if (!text) return '';
+    return text
+      .replace(/\r\n/g, '\n')
+      .replace(/<(?:b|strong)\b[^>]*>([\s\S]*?)<\/(?:b|strong)>/gi, '**$1**')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/p>\s*<p[^>]*>/gi, '\n\n')
+      .replace(/<\/?(?:p|div|span|ul|ol|li)[^>]*>/gi, '\n')
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  };
+
+  const splitCleanParagraphs = (text: string): string[] =>
+    sanitizeRichText(text)
+      .split(/\n+/)
+      .map(p => p.trim())
+      .filter(Boolean);
+
+  const boldVulnNames = (text: string, vulnNames: string[]): string => {
+    let result = sanitizeRichText(text);
+    const sorted = [...vulnNames].map(n => n?.trim()).filter(Boolean).sort((a, b) => b.length - a.length);
+    for (const name of sorted) {
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(`(?<!\\*\\*)\\b(${escaped})\\b(?!\\*\\*)`, 'gi');
+      result = result.replace(regex, '**$1**');
+    }
+    return result;
+  };
+
+  const ensureVulnPrefix = (text: string, vulnName: string, mode: 'poc' | 'impact'): string => {
+    const clean = sanitizeRichText(text);
+    if (!clean) return '';
+    const trimmedName = (vulnName || '').trim();
+    if (!trimmedName) return clean;
+    const lowered = clean.toLowerCase();
+    const nameLower = trimmedName.toLowerCase();
+    const firstToken = nameLower.split(/[\s(]/)[0];
+    if (lowered.includes(nameLower) || (firstToken.length >= 4 && lowered.startsWith(`kerentanan ${firstToken}`))) {
+      return clean;
+    }
+    return mode === 'impact'
+      ? `Kerentanan ${trimmedName}. ${clean}`
+      : `Kerentanan ${trimmedName} terjadi karena ${clean.charAt(0).toLowerCase()}${clean.slice(1)}`;
+  };
+
   // Helper to render markdown bold tokens in preview
   const renderRichText = (text: string) => {
-    if (!text) return null;
-    const parts = text.split(/(\*\*[^*]+\*\*)/g);
+    const clean = sanitizeRichText(text);
+    if (!clean) return null;
+    const parts = clean.split(/(\*\*[^*]+\*\*)/g);
     return parts.map((part, idx) => {
       if (part.startsWith('**') && part.endsWith('**')) {
         return <strong key={idx} className="font-bold text-slate-950">{part.slice(2, -2)}</strong>;
@@ -84,9 +133,22 @@ export default function VulnReportTab({ isAdminUnlocked = true, onLockAdmin }: V
       status: 'OPEN',
       notes: '',
       images: [],
+      techDescription:
+        'Kerentanan Insecure Direct Object Reference (IDOR) terjadi ketika aplikasi tidak memvalidasi kepemilikan objek secara memadai di sisi server terhadap parameter referensi yang dikirimkan pengguna.',
+      impact:
+        'Kerentanan Insecure Direct Object Reference (IDOR). Kondisi ini memungkinkan pihak yang tidak berwenang mengakses atau memanipulasi data milik pengguna lain secara tidak sah.',
+      recommendationsShort:
+        'Tambahkan validasi otorisasi kepemilikan objek di sisi server pada endpoint yang menggunakan parameter ID.',
+      recommendationsMedium:
+        'Terapkan kontrol akses berbasis peran (RBAC) dan gunakan identifier acak (UUID v4) sebagai pengganti sequential integer ID.',
+      recommendationsLong:
+        'Terapkan standar Secure Coding terkait otorisasi objek serta lakukan audit keamanan kode secara berkala.',
+      conclusionItem:
+        'Kerentanan Insecure Direct Object Reference (IDOR) dengan tingkat risiko HIGH ditemukan pada endpoint /api/v1/resource/1. Kerentanan ini terjadi karena tidak adanya validasi otorisasi kepemilikan objek di sisi server sehingga parameter dapat dimanipulasi pengguna. Kondisi tersebut memungkinkan akses tidak sah terhadap data milik pengguna lain yang berpotensi menyebabkan kebocoran informasi. Disarankan agar pengelola aplikasi segera menerapkan pemeriksaan otorisasi objek di sisi server serta melakukan pengujian keamanan secara berkala.',
       recommendations: [
-        'Pastikan bahwa setiap permintaan yang menggunakan parameter ID diverifikasi terlebih dahulu di sisi server.',
-        'Terapkan kontrol akses (RBAC) agar pengguna hanya dapat mengakses data miliknya.'
+        'Tambahkan validasi otorisasi kepemilikan objek di sisi server pada endpoint yang menggunakan parameter ID.',
+        'Terapkan kontrol akses berbasis peran (RBAC) dan gunakan identifier acak (UUID v4) sebagai pengganti sequential integer ID.',
+        'Terapkan standar Secure Coding terkait otorisasi objek serta lakukan audit keamanan kode secara berkala.'
       ]
     };
     setVulnerabilities(prev => [...prev, newItem]);
@@ -124,13 +186,71 @@ export default function VulnReportTab({ isAdminUnlocked = true, onLockAdmin }: V
             v.images.map(img => img.caption)
           ),
           impact: preset.impact(meta.appName),
+          recommendationsShort: preset.recommendationsShort,
+          recommendationsMedium: preset.recommendationsMedium,
+          recommendationsLong: preset.recommendationsLong,
+          conclusionItem: preset.conclusionItem(
+            meta.appName,
+            meta.targetUrl,
+            preset.defaultPath || v.path,
+            preset.defaultSeverity
+          ),
           recommendations: [...preset.recommendations]
         };
       })
     );
   };
 
-  // Handle uploading PoC image for a vulnerability
+  const isGenericCaption = (cap: string) => {
+    const t = (cap || '').trim();
+    if (!t) return true;
+    return /^gambar\s+\d+\.\d+(?:\.\d+)?\.?$/i.test(t) || /tampilan\s+(?:pengujian\s+temuan|bukti\s+pengujian|temuan\s+poc)/i.test(t);
+  };
+
+  const buildDefaultCaption = (vulnName: string, vulnPath: string, subNum: string, imgIdx: number): string => {
+    const fig = `Gambar ${subNum}.${imgIdx}`;
+    const lower = (vulnName || '').toLowerCase();
+    const shortPath = vulnPath && vulnPath !== '/' ? ` pada ${vulnPath.length > 32 ? vulnPath.split('/').filter(Boolean).pop() || vulnPath : vulnPath}` : '';
+    if (lower.includes('directory listing') || lower.includes('indexing')) {
+      return imgIdx === 1
+        ? `${fig} Tampilan indeks direktori terbuka${shortPath || ' pada web server'}.`
+        : `${fig} Tampilan daftar berkas internal yang dapat diakses secara publik.`;
+    }
+    if (lower.includes('error') && (lower.includes('sql') || lower.includes('database') || lower.includes('db'))) {
+      return `${fig} Tampilan Error Database${shortPath || ' pada aplikasi'}.`;
+    }
+    if (lower.includes('error') || lower.includes('verbose') || lower.includes('stack trace')) {
+      return imgIdx === 1
+        ? `${fig} Tampilan pesan error teknis yang terekspos pada aplikasi.`
+        : `${fig} Tampilan detail error database dan struktur path server.`;
+    }
+    if (lower.includes('sql') || lower.includes('injection')) {
+      return imgIdx === 1
+        ? `${fig} Tampilan hasil identifikasi kerentanan SQL Injection${shortPath}.`
+        : `${fig} Tampilan respons basis data akibat manipulasi parameter SQL.`;
+    }
+    if (lower.includes('xss') || lower.includes('cross-site')) {
+      return imgIdx === 1
+        ? `${fig} Tampilan penyisipan payload skrip XSS${shortPath}.`
+        : `${fig} Tampilan eksekusi skrip JavaScript pada peramban.`;
+    }
+    if (lower.includes('source code') || lower.includes('github') || lower.includes('repository')) {
+      return imgIdx === 1
+        ? `${fig} Tampilan repositori GitHub yang dapat diakses secara publik.`
+        : `${fig} Tampilan berkas kode sumber yang memuat informasi sensitif.`;
+    }
+    if (lower.includes('cookie')) {
+      return `${fig} Tampilan konfigurasi atribut cookie sesi pada peramban.`;
+    }
+    if (lower.includes('idor') || lower.includes('access control')) {
+      return imgIdx === 1
+        ? `${fig} Tampilan permintaan akses menggunakan parameter objek${shortPath}.`
+        : `${fig} Tampilan data pengguna lain yang berhasil diakses tanpa otorisasi.`;
+    }
+    return `${fig} Tampilan respons aplikasi yang menunjukkan celah ${vulnName || 'keamanan'}${shortPath}.`;
+  };
+
+  // Handle uploading PoC image for a vulnerability (captures exact natural dimensions losslessly)
   const handleImageUpload = (vulnId: string, files: FileList | null) => {
     if (!files || files.length === 0) return;
 
@@ -143,21 +263,30 @@ export default function VulnReportTab({ isAdminUnlocked = true, onLockAdmin }: V
         const dataUrl = e.target?.result as string;
         if (!dataUrl) return;
 
-        setVulnerabilities(prev =>
-          prev.map(v => {
-            if (v.id !== vulnId) return v;
-            const newImgIndex = v.images.length + fIdx + 1;
-            const newImage: PoCImage = {
-              id: `img-${Date.now()}-${fIdx}`,
-              dataUrl,
-              caption: `Gambar ${subNum}.${newImgIndex} Tampilan pengujian temuan ${v.name}`
-            };
-            return {
-              ...v,
-              images: [...v.images, newImage]
-            };
-          })
-        );
+        const addImageWithDims = (width?: number, height?: number) => {
+          setVulnerabilities(prev =>
+            prev.map(v => {
+              if (v.id !== vulnId) return v;
+              const newImgIndex = v.images.length + fIdx + 1;
+              const newImage: PoCImage = {
+                id: `img-${Date.now()}-${fIdx}`,
+                dataUrl,
+                caption: buildDefaultCaption(v.name, v.path, subNum, newImgIndex),
+                width,
+                height
+              };
+              return {
+                ...v,
+                images: [...v.images, newImage]
+              };
+            })
+          );
+        };
+
+        const probe = new Image();
+        probe.onload = () => addImageWithDims(probe.naturalWidth || undefined, probe.naturalHeight || undefined);
+        probe.onerror = () => addImageWithDims();
+        probe.src = dataUrl;
       };
       reader.readAsDataURL(file);
     });
@@ -184,6 +313,19 @@ export default function VulnReportTab({ isAdminUnlocked = true, onLockAdmin }: V
         return {
           ...v,
           images: v.images.map(img => (img.id === imgId ? { ...img, caption } : img))
+        };
+      })
+    );
+  };
+
+  // Update per-image detailed PoC description (rendered right beneath image caption in Word)
+  const handleUpdateImageDescription = (vulnId: string, imgId: string, description: string) => {
+    setVulnerabilities(prev =>
+      prev.map(v => {
+        if (v.id !== vulnId) return v;
+        return {
+          ...v,
+          images: v.images.map(img => (img.id === imgId ? { ...img, description } : img))
         };
       })
     );
@@ -217,6 +359,7 @@ export default function VulnReportTab({ isAdminUnlocked = true, onLockAdmin }: V
       signerRole: 'Ketua Tim Kerja Penyelenggaraan Layanan Tim Tanggap Insiden Siber (CSIRT) dan Pelindungan Data Pribadi (PDP),',
       signerName: 'Istiqomah, SS, MKM',
       signaturePlaceholder: '${ttd_pengirim}',
+      reportSource: DEFAULT_REPORT_SOURCE,
       executiveSummary: '',
       overallImpact: '',
       conclusion: ''
@@ -234,6 +377,10 @@ export default function VulnReportTab({ isAdminUnlocked = true, onLockAdmin }: V
         techDescription: '',
         pocNarrative: '',
         impact: '',
+        recommendationsShort: '',
+        recommendationsMedium: '',
+        recommendationsLong: '',
+        conclusionItem: '',
         recommendations: []
       }
     ]);
@@ -254,6 +401,7 @@ export default function VulnReportTab({ isAdminUnlocked = true, onLockAdmin }: V
         date: meta.reportDate,
         tlp: meta.tlp,
         instansi: meta.instansi,
+        reportSource: meta.reportSource || DEFAULT_REPORT_SOURCE,
         vulnerabilities: vulnerabilities.map(v => ({
           name: v.name,
           path: v.path,
@@ -264,9 +412,9 @@ export default function VulnReportTab({ isAdminUnlocked = true, onLockAdmin }: V
           images: v.images.map(img => ({
             id: img.id,
             dataUrl: img.dataUrl,
-            caption: img.caption
+            caption: isGenericCaption(img.caption) ? '' : img.caption
           })),
-          imageCaptions: v.images.map(img => img.caption)
+          imageCaptions: v.images.map(img => (isGenericCaption(img.caption) ? '' : img.caption))
         }))
       };
 
@@ -280,34 +428,46 @@ export default function VulnReportTab({ isAdminUnlocked = true, onLockAdmin }: V
 
       if (json.success && json.data) {
         const data = json.data;
-        // Update executive summary, overall impact, and conclusion
         setMeta(prev => ({
           ...prev,
-          executiveSummary: data.executiveSummary || prev.executiveSummary,
-          overallImpact: data.overallImpact || prev.overallImpact,
-          conclusion: data.conclusion || prev.conclusion
+          executiveSummary: data.executiveSummary ? sanitizeRichText(data.executiveSummary) : prev.executiveSummary,
+          overallImpact: data.overallImpact ? sanitizeRichText(data.overallImpact) : prev.overallImpact,
+          conclusion: data.conclusion ? sanitizeRichText(data.conclusion) : prev.conclusion
         }));
 
-        // Update each vulnerability's technical details and image captions if available
         if (Array.isArray(data.vulnDetails)) {
           setVulnerabilities(prev =>
             prev.map((v, idx) => {
               const aiDetail = data.vulnDetails[idx] || data.vulnDetails.find((d: any) => d.name?.toLowerCase().includes(v.name.toLowerCase()));
               if (!aiDetail) return v;
+              const recShort = sanitizeRichText(aiDetail.recommendationsShort || aiDetail.recommendations?.[0] || v.recommendationsShort || '');
+              const recMed = sanitizeRichText(aiDetail.recommendationsMedium || aiDetail.recommendations?.[1] || v.recommendationsMedium || '');
+              const recLong = sanitizeRichText(aiDetail.recommendationsLong || aiDetail.recommendations?.[2] || v.recommendationsLong || '');
               return {
                 ...v,
-                techDescription: aiDetail.techDescription || v.techDescription,
-                pocNarrative: aiDetail.pocNarrative || v.pocNarrative,
-                impact: aiDetail.impact || v.impact,
+                techDescription: aiDetail.techDescription ? sanitizeRichText(aiDetail.techDescription) : v.techDescription,
+                pocNarrative: aiDetail.pocNarrative ? sanitizeRichText(aiDetail.pocNarrative) : v.pocNarrative,
+                impact: aiDetail.impact ? sanitizeRichText(aiDetail.impact) : v.impact,
+                recommendationsShort: recShort,
+                recommendationsMedium: recMed,
+                recommendationsLong: recLong,
+                conclusionItem: aiDetail.conclusionItem ? sanitizeRichText(aiDetail.conclusionItem) : v.conclusionItem,
                 recommendations: aiDetail.recommendations && aiDetail.recommendations.length > 0
-                  ? aiDetail.recommendations
-                  : v.recommendations,
-                images: Array.isArray(aiDetail.imageCaptions) && aiDetail.imageCaptions.length > 0
-                  ? v.images.map((img, imgI) => ({
-                      ...img,
-                      caption: aiDetail.imageCaptions[imgI] || img.caption
-                    }))
-                  : v.images
+                  ? aiDetail.recommendations.map((r: string) => sanitizeRichText(r))
+                  : [recShort, recMed, recLong].filter(Boolean),
+                images:
+                  (Array.isArray(aiDetail.imageCaptions) && aiDetail.imageCaptions.length > 0) ||
+                  (Array.isArray(aiDetail.imageDescriptions) && aiDetail.imageDescriptions.length > 0)
+                    ? v.images.map((img, imgI) => ({
+                        ...img,
+                        caption: aiDetail.imageCaptions?.[imgI]
+                          ? sanitizeRichText(aiDetail.imageCaptions[imgI])
+                          : img.caption,
+                        description: aiDetail.imageDescriptions?.[imgI]
+                          ? sanitizeRichText(aiDetail.imageDescriptions[imgI])
+                          : img.description
+                      }))
+                    : v.images
               };
             })
           );
@@ -357,7 +517,7 @@ export default function VulnReportTab({ isAdminUnlocked = true, onLockAdmin }: V
         subNum,
         images: vuln.images.map(img => ({
           dataUrl: img.dataUrl,
-          caption: img.caption
+          caption: isGenericCaption(img.caption) ? '' : img.caption
         }))
       };
 
@@ -368,21 +528,48 @@ export default function VulnReportTab({ isAdminUnlocked = true, onLockAdmin }: V
       });
       const json = await res.json().catch(() => ({}));
       if (json.success && json.data) {
-        const { pocNarrative, imageCaptions, techDescription, impact } = json.data;
+        const {
+          pocNarrative,
+          imageCaptions,
+          imageDescriptions,
+          techDescription,
+          impact,
+          recommendationsShort,
+          recommendationsMedium,
+          recommendationsLong,
+          conclusionItem
+        } = json.data;
         setVulnerabilities(prev =>
           prev.map(v => {
             if (v.id !== vulnId) return v;
+            const recShort = sanitizeRichText(v.recommendationsShort || recommendationsShort || '');
+            const recMed = sanitizeRichText(v.recommendationsMedium || recommendationsMedium || '');
+            const recLong = sanitizeRichText(v.recommendationsLong || recommendationsLong || '');
             return {
               ...v,
-              pocNarrative: pocNarrative || v.pocNarrative,
-              techDescription: v.techDescription ? v.techDescription : (techDescription || v.techDescription),
-              impact: v.impact ? v.impact : (impact || v.impact),
-              images: Array.isArray(imageCaptions) && imageCaptions.length > 0
-                ? v.images.map((img, idx) => ({
-                    ...img,
-                    caption: imageCaptions[idx] || img.caption
-                  }))
-                : v.images
+              pocNarrative: pocNarrative ? sanitizeRichText(pocNarrative) : v.pocNarrative,
+              techDescription: v.techDescription ? v.techDescription : (techDescription ? sanitizeRichText(techDescription) : v.techDescription),
+              impact: v.impact ? v.impact : (impact ? sanitizeRichText(impact) : v.impact),
+              recommendationsShort: recShort,
+              recommendationsMedium: recMed,
+              recommendationsLong: recLong,
+              conclusionItem: v.conclusionItem || (conclusionItem ? sanitizeRichText(conclusionItem) : ''),
+              recommendations: [recShort, recMed, recLong].filter(Boolean).length > 0
+                ? [recShort, recMed, recLong].filter(Boolean)
+                : v.recommendations,
+              images:
+                (Array.isArray(imageCaptions) && imageCaptions.length > 0) ||
+                (Array.isArray(imageDescriptions) && imageDescriptions.length > 0)
+                  ? v.images.map((img, idx) => ({
+                      ...img,
+                      caption: imageCaptions?.[idx]
+                        ? sanitizeRichText(imageCaptions[idx])
+                        : img.caption,
+                      description: imageDescriptions?.[idx]
+                        ? sanitizeRichText(imageDescriptions[idx])
+                        : img.description
+                    }))
+                  : v.images
             };
           })
         );
@@ -441,6 +628,20 @@ export default function VulnReportTab({ isAdminUnlocked = true, onLockAdmin }: V
             (preset
               ? preset.impact(meta.appName)
               : `Dapat mengakibatkan akses tidak sah dan manipulasi data pada aplikasi ${meta.appName}.`),
+          recommendationsShort:
+            v.recommendationsShort ||
+            (preset ? preset.recommendationsShort : `Terapkan validasi dan pembatasan akses segera pada endpoint ${v.path}.`),
+          recommendationsMedium:
+            v.recommendationsMedium ||
+            (preset ? preset.recommendationsMedium : `Perbaiki logika aplikasi dan konfigurasi keamanan terkait temuan ${v.name}.`),
+          recommendationsLong:
+            v.recommendationsLong ||
+            (preset ? preset.recommendationsLong : `Terapkan standar Secure Coding dan audit keamanan kode secara berkala.`),
+          conclusionItem:
+            v.conclusionItem ||
+            (preset
+              ? preset.conclusionItem(meta.appName, meta.targetUrl, v.path, v.severity)
+              : `Kerentanan ${v.name} dengan tingkat severity ${v.severity} pada path ${v.path} aplikasi ${meta.targetUrl}.`),
           recommendations:
             v.recommendations && v.recommendations.length > 0
               ? v.recommendations
@@ -450,11 +651,10 @@ export default function VulnReportTab({ isAdminUnlocked = true, onLockAdmin }: V
     );
   };
 
-  // Download Word (.docx) file using the official Google Drive template
+  // Download Word (.docx) file using the official template
   const handleDownloadDocx = async () => {
     setIsDownloading(true);
     try {
-      // Ensure narratives are populated
       if (!meta.executiveSummary) {
         applyLocalNarrativesFallback();
       }
@@ -468,24 +668,30 @@ export default function VulnReportTab({ isAdminUnlocked = true, onLockAdmin }: V
         instansi: meta.instansi,
         signerName: meta.signerName,
         signerPosition: meta.signerRole,
-        executiveSummary: meta.executiveSummary,
-        overallImpact: meta.overallImpact,
-        conclusion: meta.conclusion,
+        reportSource: meta.reportSource || DEFAULT_REPORT_SOURCE,
+        executiveSummary: meta.executiveSummary || '',
+        overallImpact: meta.overallImpact || '',
+        conclusion: meta.conclusion || '',
         vulnerabilities: vulnerabilities.map(v => ({
           id: v.id,
           name: v.name,
           path: v.path,
-          severity: v.severity,
+          severity: v.severity as any,
           owasp: v.owasp,
           status: v.status,
           techDescription: v.techDescription,
           pocNarrative: v.pocNarrative,
           impact: v.impact,
           recommendations: v.recommendations,
+          recommendationsShort: v.recommendationsShort,
+          recommendationsMedium: v.recommendationsMedium,
+          recommendationsLong: v.recommendationsLong,
+          conclusionItem: v.conclusionItem,
           images: (v.images || []).map(img => ({
             id: img.id,
             dataUrl: img.dataUrl,
             caption: img.caption,
+            description: img.description,
             width: img.width,
             height: img.height
           }))
@@ -772,11 +978,11 @@ export default function VulnReportTab({ isAdminUnlocked = true, onLockAdmin }: V
               </div>
             </div>
 
-            {/* Global Executive Summary & Conclusion Review */}
+            {/* Global Executive Summary, Conclusion & Report Source */}
             <div className="bg-slate-900/80 border border-slate-800 rounded-xl p-5 shadow-sm space-y-4">
               <h2 className="text-sm font-bold text-white flex items-center gap-2 border-b border-slate-800 pb-2">
                 <Sparkles className="w-4 h-4 text-purple-400" />
-                Ringkasan Eksekutif & Simpulan
+                Ringkasan Eksekutif, Kesimpulan & Sumber
               </h2>
 
               <div className="space-y-3 text-xs">
@@ -786,24 +992,43 @@ export default function VulnReportTab({ isAdminUnlocked = true, onLockAdmin }: V
                   </label>
                   <textarea
                     rows={4}
-                    value={meta.executiveSummary}
+                    value={meta.executiveSummary || ''}
                     onChange={e => setMeta({ ...meta, executiveSummary: e.target.value })}
-                    placeholder="Klik 'Generate Narasi dengan AI' untuk mengisi otomatis, atau ketik ringkasan di sini..."
+                    placeholder="Klik 'Generate Narasi AI' untuk mengisi otomatis, atau ketik ringkasan di sini..."
                     className="w-full bg-slate-950 border border-slate-800 rounded-md p-2.5 text-slate-300 focus:outline-none focus:border-indigo-500 text-xs leading-relaxed"
                   />
                 </div>
 
                 <div>
                   <label className="block text-slate-400 font-medium mb-1">
-                    5. Simpulan:
+                    6. Kesimpulan (Poin Utama #1):
                   </label>
                   <textarea
                     rows={3}
-                    value={meta.conclusion}
+                    value={meta.conclusion || ''}
                     onChange={e => setMeta({ ...meta, conclusion: e.target.value })}
-                    placeholder="Kesimpulan hasil pengujian keamanan..."
+                    placeholder="Ringkasan keseluruhan hasil validasi keamanan..."
                     className="w-full bg-slate-950 border border-slate-800 rounded-md p-2.5 text-slate-300 focus:outline-none focus:border-indigo-500 text-xs leading-relaxed"
                   />
+                  <span className="text-[10px] text-slate-500 mt-0.5 block">
+                    Poin kesimpulan 2 dst. otomatis dibuat dari ringkasan masing-masing kerentanan.
+                  </span>
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 font-medium mb-1">
+                    7. Sumber Laporan:
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={meta.reportSource ?? DEFAULT_REPORT_SOURCE}
+                    onChange={e => setMeta({ ...meta, reportSource: e.target.value })}
+                    placeholder="Contoh: Berasal dari informasi kerentanan yang diterima melalui email Kemenkes CSIRT (csirt@kemkes.go.id)"
+                    className="w-full bg-slate-950 border border-slate-800 rounded-md p-2.5 text-slate-300 focus:outline-none focus:border-indigo-500 text-xs leading-relaxed"
+                  />
+                  <span className="text-[10px] text-slate-500 mt-0.5 block">
+                    Misalnya: email CSIRT, laporan bug hunter, BSSN, atau threat intel SOC.
+                  </span>
                 </div>
               </div>
             </div>
@@ -1141,6 +1366,16 @@ export default function VulnReportTab({ isAdminUnlocked = true, onLockAdmin }: V
                                       placeholder={`Gambar ${subNum}.${imgIdx + 1} Keterangan temuan...`}
                                       className="w-full bg-slate-950 border border-slate-800 rounded px-2.5 py-1 text-[11px] text-slate-300 focus:outline-none focus:border-indigo-500"
                                     />
+                                    <label className="text-[10px] text-slate-400 font-medium mt-1">
+                                      Deskripsi Detail Gambar (muncul tepat di bawah gambar Word):
+                                    </label>
+                                    <textarea
+                                      rows={4}
+                                      value={img.description || ''}
+                                      onChange={e => handleUpdateImageDescription(vuln.id, img.id, e.target.value)}
+                                      placeholder={`Pada Gambar ${subNum}.${imgIdx + 1}, jelaskan secara rinci tool/command, parameter, URL, status HTTP, versi DBMS/OS, daftar database/tabel, atau pesan error yang tampak di screenshot...`}
+                                      className="w-full bg-slate-950 border border-slate-800 rounded px-2.5 py-1.5 text-[11px] text-slate-300 leading-relaxed focus:outline-none focus:border-indigo-500"
+                                    />
                                   </div>
                                 </div>
                               ))}
@@ -1226,73 +1461,109 @@ export default function VulnReportTab({ isAdminUnlocked = true, onLockAdmin }: V
                               />
                             </div>
 
-                            <div>
-                              <div className="flex items-center justify-between mb-1.5">
-                                <label className="text-slate-400 font-medium">
-                                  Rekomendasi Mitigasi ({vuln.recommendations?.length || 0} Poin):
+                            <div className="space-y-2.5 border-t border-slate-800/70 pt-3">
+                              <label className="block text-slate-200 font-semibold">
+                                5. Rekomendasi Mitigasi (Jangka Pendek / Menengah / Panjang):
+                              </label>
+
+                              <div>
+                                <label className="block text-slate-400 font-medium mb-1">
+                                  1. Rekomendasi jangka pendek:
                                 </label>
-                                <button
-                                  type="button"
-                                  onClick={() => {
+                                <textarea
+                                  rows={2}
+                                  value={vuln.recommendationsShort ?? vuln.recommendations?.[0] ?? ''}
+                                  onChange={e => {
+                                    const val = e.target.value;
                                     setVulnerabilities(prev =>
                                       prev.map(v => {
                                         if (v.id !== vuln.id) return v;
+                                        const med = v.recommendationsMedium ?? v.recommendations?.[1] ?? '';
+                                        const lng = v.recommendationsLong ?? v.recommendations?.[2] ?? '';
                                         return {
                                           ...v,
-                                          recommendations: [...(v.recommendations || []), 'Rekomendasi mitigasi baru...']
+                                          recommendationsShort: val,
+                                          recommendations: [val, med, lng].filter(Boolean)
                                         };
                                       })
                                     );
                                   }}
-                                  className="text-[11px] text-indigo-400 hover:text-indigo-300 font-medium"
-                                >
-                                  + Tambah Poin Rekomendasi
-                                </button>
+                                  placeholder="Tindakan cepat/segera (mis. nonaktifkan directory indexing, batasi akses, rotasi kredensial)..."
+                                  className="w-full bg-slate-950 border border-slate-800 rounded-md p-2.5 text-slate-300 focus:outline-none focus:border-indigo-500 text-xs leading-relaxed"
+                                />
                               </div>
 
-                              <div className="space-y-1.5">
-                                {(vuln.recommendations || []).map((rec, rIdx) => (
-                                  <div key={rIdx} className="flex items-center gap-2">
-                                    <span className="text-[11px] font-bold text-slate-500 w-4 text-right">
-                                      {rIdx + 1}.
-                                    </span>
-                                    <input
-                                      type="text"
-                                      value={rec}
-                                      onChange={e => {
-                                        const newRecVal = e.target.value;
-                                        setVulnerabilities(prev =>
-                                          prev.map(v => {
-                                            if (v.id !== vuln.id) return v;
-                                            const updated = [...(v.recommendations || [])];
-                                            updated[rIdx] = newRecVal;
-                                            return { ...v, recommendations: updated };
-                                          })
-                                        );
-                                      }}
-                                      className="flex-1 bg-slate-950 border border-slate-800 rounded px-2.5 py-1 text-[11px] text-slate-300 focus:outline-none focus:border-indigo-500"
-                                    />
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setVulnerabilities(prev =>
-                                          prev.map(v => {
-                                            if (v.id !== vuln.id) return v;
-                                            return {
-                                              ...v,
-                                              recommendations: (v.recommendations || []).filter((_, i) => i !== rIdx)
-                                            };
-                                          })
-                                        );
-                                      }}
-                                      className="p-1 text-slate-500 hover:text-rose-400"
-                                      title="Hapus poin rekomendasi"
-                                    >
-                                      <Trash2 className="w-3.5 h-3.5" />
-                                    </button>
-                                  </div>
-                                ))}
+                              <div>
+                                <label className="block text-slate-400 font-medium mb-1">
+                                  2. Rekomendasi jangka menengah:
+                                </label>
+                                <textarea
+                                  rows={2}
+                                  value={vuln.recommendationsMedium ?? vuln.recommendations?.[1] ?? ''}
+                                  onChange={e => {
+                                    const val = e.target.value;
+                                    setVulnerabilities(prev =>
+                                      prev.map(v => {
+                                        if (v.id !== vuln.id) return v;
+                                        const sht = v.recommendationsShort ?? v.recommendations?.[0] ?? '';
+                                        const lng = v.recommendationsLong ?? v.recommendations?.[2] ?? '';
+                                        return {
+                                          ...v,
+                                          recommendationsMedium: val,
+                                          recommendations: [sht, val, lng].filter(Boolean)
+                                        };
+                                      })
+                                    );
+                                  }}
+                                  placeholder="Perbaikan teknis menyeluruh (mis. prepared statement, RBAC, penataan konfigurasi)..."
+                                  className="w-full bg-slate-950 border border-slate-800 rounded-md p-2.5 text-slate-300 focus:outline-none focus:border-indigo-500 text-xs leading-relaxed"
+                                />
                               </div>
+
+                              <div>
+                                <label className="block text-slate-400 font-medium mb-1">
+                                  3. Rekomendasi jangka panjang:
+                                </label>
+                                <textarea
+                                  rows={2}
+                                  value={vuln.recommendationsLong ?? vuln.recommendations?.[2] ?? ''}
+                                  onChange={e => {
+                                    const val = e.target.value;
+                                    setVulnerabilities(prev =>
+                                      prev.map(v => {
+                                        if (v.id !== vuln.id) return v;
+                                        const sht = v.recommendationsShort ?? v.recommendations?.[0] ?? '';
+                                        const med = v.recommendationsMedium ?? v.recommendations?.[1] ?? '';
+                                        return {
+                                          ...v,
+                                          recommendationsLong: val,
+                                          recommendations: [sht, med, val].filter(Boolean)
+                                        };
+                                      })
+                                    );
+                                  }}
+                                  placeholder="Tata kelola & pencegahan jangka panjang (mis. secure coding, audit kode & pentest berkala)..."
+                                  className="w-full bg-slate-950 border border-slate-800 rounded-md p-2.5 text-slate-300 focus:outline-none focus:border-indigo-500 text-xs leading-relaxed"
+                                />
+                              </div>
+                            </div>
+
+                            <div>
+                              <label className="block text-slate-400 font-medium mb-1">
+                                Poin Kesimpulan Kerentanan Ini (Bagian 6):
+                              </label>
+                              <textarea
+                                rows={2}
+                                value={vuln.conclusionItem || ''}
+                                onChange={e => {
+                                  const text = e.target.value;
+                                  setVulnerabilities(prev =>
+                                    prev.map(v => (v.id === vuln.id ? { ...v, conclusionItem: text } : v))
+                                  );
+                                }}
+                                placeholder="Ringkasan temuan untuk daftar bernomor di bagian 6. Kesimpulan..."
+                                className="w-full bg-slate-950 border border-slate-800 rounded-md p-2.5 text-slate-300 focus:outline-none focus:border-indigo-500 text-xs leading-relaxed"
+                              />
                             </div>
                           </div>
                         </div>
@@ -1391,6 +1662,24 @@ export default function VulnReportTab({ isAdminUnlocked = true, onLockAdmin }: V
               </span>
             </div>
 
+            {/* Daftar Isi Preview */}
+            <div className="border border-slate-200 rounded-md p-4 bg-slate-50/70 space-y-1.5 text-xs text-slate-800">
+              <div className="font-bold text-sm text-slate-900 mb-2">Daftar Isi</div>
+              <div className="font-bold">Notifikasi Kerentanan</div>
+              <div className="pl-3 font-semibold">1. Ringkasan Eksekutif</div>
+              <div className="pl-3 font-semibold">2. Kerentanan</div>
+              <div className="pl-3 font-semibold">3. PoC</div>
+              {vulnerabilities.map((v, idx) => (
+                <div key={`toc-${v.id}`} className="pl-9 font-bold text-slate-700">
+                  3.{idx + 1}. {v.name || `Temuan ${idx + 1}`}
+                </div>
+              ))}
+              <div className="pl-3 font-semibold">4. Dampak</div>
+              <div className="pl-3 font-semibold">5. Rekomendasi</div>
+              <div className="pl-3 font-semibold">6. Kesimpulan</div>
+              <div className="pl-3 font-semibold">7. Sumber Laporan</div>
+            </div>
+
             {/* Document Title on Page 3 */}
             <div className="space-y-1 pt-2">
               <h1 className="text-xl font-bold text-slate-900">Notifikasi Kerentanan</h1>
@@ -1400,18 +1689,22 @@ export default function VulnReportTab({ isAdminUnlocked = true, onLockAdmin }: V
             </div>
 
             {/* 1. Ringkasan Eksekutif */}
-            <div className="space-y-3">
+            <div className="space-y-2.5">
               <div className="bg-[#B2B2B2] text-white px-3 py-1 font-bold text-sm rounded-sm">
                 1. Ringkasan Eksekutif
               </div>
-              <p className="text-xs text-slate-700 leading-[1.75] whitespace-pre-line text-justify">
-                {renderRichText(
+              <div className="space-y-2">
+                {splitCleanParagraphs(
                   meta.executiveSummary ||
                     `Terdeteksi adanya beberapa potensi kerentanan yaitu **${vulnerabilities
                       .map(v => v.name)
-                      .join(' dan ')}** pada aplikasi ${meta.appName} (**${meta.targetUrl}**).`
-                )}
-              </p>
+                      .join(', ')}** pada aplikasi ${meta.appName} (${meta.targetUrl}).`
+                ).map((para, pIdx) => (
+                  <p key={`exec-${pIdx}`} className="text-xs text-slate-800 leading-[1.45] text-justify">
+                    {renderRichText(boldVulnNames(para, vulnerabilities.map(v => v.name)))}
+                  </p>
+                ))}
+              </div>
             </div>
 
             {/* 2. Tabel Kerentanan */}
@@ -1462,41 +1755,59 @@ export default function VulnReportTab({ isAdminUnlocked = true, onLockAdmin }: V
                 3. PoC
               </div>
 
+              {/* All root-cause descriptions appear right under 3. PoC before sub-ribbon 3.1. */}
+              <div className="space-y-2">
+                {vulnerabilities.map(v =>
+                  v.techDescription ? (
+                    <p key={`desc-${v.id}`} className="text-xs text-slate-800 leading-[1.45] whitespace-pre-line text-justify">
+                      {renderRichText(ensureVulnPrefix(v.techDescription, v.name, 'poc'))}
+                    </p>
+                  ) : null
+                )}
+              </div>
+
               {vulnerabilities.map((v, idx) => (
-                <div key={v.id} className="space-y-3 pt-2">
+                <div key={v.id} className="space-y-2.5 pt-2">
                   <div className="bg-[#B2B2B2] text-white px-3 py-0.5 font-bold text-xs rounded-sm">
-                    3.{idx + 1} {v.name}
+                    3.{idx + 1}. {v.name}
                   </div>
 
-                  {v.techDescription && (
-                    <p className="text-xs text-slate-700 leading-[1.75] whitespace-pre-line text-justify">
-                      {v.techDescription}
-                    </p>
-                  )}
-
-                  {/* Render Embedded Images */}
                   {v.images && v.images.length > 0 && (
-                    <div className="space-y-4 my-3">
+                    <div className="space-y-4 my-2">
                       {v.images.map(img => (
-                        <div key={img.id} className="flex flex-col items-center gap-2">
-                          <div className="border border-slate-300 rounded p-1 bg-slate-50 max-w-lg shadow-sm">
-                            <img
-                              src={img.dataUrl}
-                              alt={img.caption}
-                              className="max-h-64 object-contain rounded"
-                            />
+                        <div key={img.id} className="space-y-2">
+                          <div className="flex flex-col items-center gap-1.5">
+                            <div className="border border-slate-300 rounded p-1 bg-slate-50 w-full max-w-[600px] shadow-sm flex justify-center">
+                              <img
+                                src={img.dataUrl}
+                                alt={img.caption}
+                                className="w-full h-auto max-h-[560px] object-contain rounded"
+                              />
+                            </div>
+                            <span className="text-[11px] text-slate-700 text-center">
+                              {sanitizeRichText(img.caption)}
+                            </span>
                           </div>
-                          <span className="text-[11px] text-slate-600 italic">
-                            {img.caption}
-                          </span>
+                          {img.description && img.description.trim() && (
+                            <div className="space-y-1.5">
+                              {splitCleanParagraphs(img.description).map((descPara, dIdx) => (
+                                <p
+                                  key={`${img.id}-desc-${dIdx}`}
+                                  className="text-xs text-slate-800 leading-[1.45] whitespace-pre-line text-justify"
+                                >
+                                  {renderRichText(descPara)}
+                                </p>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       ))}
                     </div>
                   )}
 
-                  {v.pocNarrative && (
-                    <p className="text-xs text-slate-700 leading-[1.75] whitespace-pre-line text-justify">
-                      {v.pocNarrative}
+                  {v.pocNarrative && !(v.images && v.images.some(img => img.description?.trim())) && (
+                    <p className="text-xs text-slate-800 leading-[1.45] whitespace-pre-line text-justify">
+                      {renderRichText(v.pocNarrative)}
                     </p>
                   )}
                 </div>
@@ -1504,57 +1815,99 @@ export default function VulnReportTab({ isAdminUnlocked = true, onLockAdmin }: V
             </div>
 
             {/* 4. Dampak */}
-            <div className="space-y-3">
+            <div className="space-y-2">
               <div className="bg-[#B2B2B2] text-white px-3 py-1 font-bold text-sm rounded-sm">
                 4. Dampak
               </div>
-              <p className="text-xs text-slate-700 leading-[1.75] whitespace-pre-line text-justify">
-                {meta.overallImpact ||
-                  vulnerabilities.map(v => v.impact).filter(Boolean).join('\n\n') ||
-                  'Kerentanan yang teridentifikasi berpotensi membuka celah terhadap kerahasiaan dan integritas data.'}
-              </p>
-            </div>
-
-            {/* 5. Simpulan */}
-            <div className="space-y-3">
-              <div className="bg-[#B2B2B2] text-white px-3 py-1 font-bold text-sm rounded-sm">
-                5. Simpulan
-              </div>
-              <p className="text-xs text-slate-700 leading-[1.75]">Berikut kesimpulan dari notif insiden kerentanan ini.</p>
-              <p className="text-xs text-slate-700 leading-[1.75] whitespace-pre-line text-justify">
-                {meta.conclusion || 'Berdasarkan hasil pengujian keamanan, teridentifikasi celah kerentanan yang memerlukan mitigasi segera.'}
-              </p>
-            </div>
-
-            {/* 6. Rekomendasi */}
-            <div className="space-y-3">
-              <div className="bg-[#B2B2B2] text-white px-3 py-1 font-bold text-sm rounded-sm">
-                6. Rekomendasi
-              </div>
-              <p className="text-xs text-slate-700 leading-[1.75]">Berikut ini adalah beberapa saran dan rekomendasi yang dapat kami berikan.</p>
-
-              {vulnerabilities.length === 1 ? (
-                <ol className="list-decimal list-inside space-y-2 text-xs text-slate-700 pl-2 leading-[1.75]">
-                  {(vulnerabilities[0].recommendations || []).map((rec, rIdx) => (
-                    <li key={rIdx} className="leading-[1.75]">
-                      {rec.replace(/^\d+[\.\)]\s*/, '')}
-                    </li>
-                  ))}
-                </ol>
+              {vulnerabilities.some(v => v.impact?.trim()) ? (
+                vulnerabilities.map(v =>
+                  v.impact?.trim() ? (
+                    <p key={`imp-${v.id}`} className="text-xs text-slate-800 leading-[1.45] whitespace-pre-line text-justify">
+                      {renderRichText(ensureVulnPrefix(v.impact, v.name, 'impact'))}
+                    </p>
+                  ) : null
+                )
               ) : (
-                vulnerabilities.map(v => (
-                  <div key={v.id} className="space-y-1.5 text-xs text-slate-800">
-                    <div className="font-bold text-slate-900">Rekomendasi {v.name}:</div>
-                    <ol className="list-decimal list-inside space-y-2 text-slate-700 pl-2 leading-[1.75]">
-                      {(v.recommendations || []).map((rec, rIdx) => (
-                        <li key={rIdx} className="leading-[1.75]">
-                          {rec.replace(/^\d+[\.\)]\s*/, '')}
-                        </li>
-                      ))}
-                    </ol>
-                  </div>
-                ))
+                <p className="text-xs text-slate-800 leading-[1.45] whitespace-pre-line text-justify">
+                  {renderRichText(
+                    meta.overallImpact ||
+                      'Kerentanan yang teridentifikasi berpotensi membuka celah terhadap kerahasiaan dan integritas data.'
+                  )}
+                </p>
               )}
+            </div>
+
+            {/* 5. Rekomendasi */}
+            <div className="space-y-1.5">
+              <div className="bg-[#B2B2B2] text-white px-3 py-1 font-bold text-sm rounded-sm">
+                5. Rekomendasi
+              </div>
+              <p className="text-xs text-slate-800 leading-[1.4] m-0">
+                Berikut ini adalah beberapa saran dan rekomendasi yang dapat kami berikan.
+              </p>
+
+              <div className="space-y-2">
+                {vulnerabilities.map(v => {
+                  const shortRec = sanitizeRichText(v.recommendationsShort || v.recommendations?.[0] || `Batasi akses dan lakukan perbaikan segera pada endpoint ${v.path}.`);
+                  const medRec = sanitizeRichText(v.recommendationsMedium || v.recommendations?.[1] || `Perbaiki validasi dan konfigurasi keamanan untuk menutup akar masalah ${v.name}.`);
+                  const longRec = sanitizeRichText(v.recommendationsLong || v.recommendations?.[2] || `Terapkan standar Secure Coding dan audit keamanan kode secara berkala.`);
+                  return (
+                    <div key={`rec-${v.id}`} className="text-xs text-slate-800 leading-[1.4]">
+                      <div className="font-normal text-slate-800">Kerentanan {v.name}</div>
+                      <ol className="list-decimal pl-6 space-y-0.5 text-slate-800">
+                        <li>
+                          <div className="font-normal text-slate-800">Rekomendasi jangka pendek</div>
+                          <p className="text-justify m-0">{shortRec}</p>
+                        </li>
+                        <li>
+                          <div className="font-normal text-slate-800">Rekomendasi jangka menengah</div>
+                          <p className="text-justify m-0">{medRec}</p>
+                        </li>
+                        <li>
+                          <div className="font-normal text-slate-800">Rekomendasi jangka panjang</div>
+                          <p className="text-justify m-0">{longRec}</p>
+                        </li>
+                      </ol>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* 6. Kesimpulan */}
+            <div className="space-y-2">
+              <div className="bg-[#B2B2B2] text-white px-3 py-1 font-bold text-sm rounded-sm">
+                6. Kesimpulan
+              </div>
+              <p className="text-xs text-slate-800 leading-[1.45]">
+                Berikut kesimpulan dari notifikasi kerentanan ini.
+              </p>
+              <ol className="list-decimal pl-5 space-y-2 text-xs text-slate-800 leading-[1.45] text-justify">
+                <li>
+                  {renderRichText(
+                    meta.conclusion ||
+                      `Berdasarkan hasil validasi keamanan yang telah dilakukan terhadap ${meta.appName} (${meta.targetUrl}), teridentifikasi kerentanan ${vulnerabilities.map(v => v.name).join(', ')}.`
+                  )}
+                </li>
+                {vulnerabilities.map(v => {
+                  const rawConc = sanitizeRichText(v.conclusionItem || '');
+                  const isTelegraphic = /\(\s*(?:severity|risiko|path|akar masalah|dampak)\s*:/i.test(rawConc) || /akar masalah\s*:/i.test(rawConc);
+                  const displayConc = !rawConc || isTelegraphic
+                    ? `Kerentanan ${v.name} dengan tingkat risiko ${v.severity} ditemukan pada path ${v.path} aplikasi ${meta.appName} (${meta.targetUrl}). Kerentanan ini terjadi karena validasi maupun konfigurasi keamanan terkait belum diterapkan secara memadai sehingga dapat dimanfaatkan oleh pihak yang tidak berwenang. Kondisi tersebut berpotensi mengganggu kerahasiaan, integritas, maupun keamanan data pada sistem yang terdampak. Disarankan agar pengelola aplikasi segera menerapkan perbaikan teknis sesuai rekomendasi serta melakukan pengujian keamanan secara berkala.`
+                    : rawConc;
+                  return <li key={`conc-${v.id}`}>{displayConc}</li>;
+                })}
+              </ol>
+            </div>
+
+            {/* 7. Sumber Laporan */}
+            <div className="space-y-3">
+              <div className="bg-[#B2B2B2] text-white px-3 py-1 font-bold text-sm rounded-sm">
+                7. Sumber Laporan
+              </div>
+              <p className="text-xs text-slate-700 leading-[1.75] whitespace-pre-line text-justify">
+                {meta.reportSource || DEFAULT_REPORT_SOURCE}
+              </p>
             </div>
 
             {/* Official Signature Block - Right Aligned (matches ind 5670 in Word doc) */}
