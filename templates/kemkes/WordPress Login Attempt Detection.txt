@@ -1,0 +1,56 @@
+Dear Team KEMKES,
+
+Berikut kami informasikan terdapat ticket yang sudah kami buat mohon untuk dilakukan pengecekan dan dilakukan tindakan terhadap mitigasi yang sudah kami sampaikan ditiket tersebut:
+
+===============================
+
+Sec. Event : {event_name}<br>
+Category : {severity}<br>
+Magnitude : {sev_magnitude}<br>
+Action : Closed<br>
+Waktu Deteksi : {tanggal} {waktu}<br>
+
+===============================
+
+Deskripsi Event :<br>
+Tim SOC mendeteksi adanya komunikasi anomali yang terjadi pada<br>
+
+Source IP :<br>
+{src_ip}	 
+
+Source Country :<br>
+{src_country} 
+
+Destination IP :<br>
+{dst_ip}
+
+Destination Port:<br>
+{dst_port} 
+
+Destination Country :<br>
+{dst_country}
+
+Query :<br>
+{query}
+
+URL/DNS :<br>
+{url}
+
+===============================
+
+Alert ini menunjukkan adanya upaya login ke sistem WordPress yang terdeteksi melalui log HTTP atau IDS/IPS. Upaya login ini bisa merupakan aktivitas sah (user login normal), namun juga dapat mengindikasikan brute-force attack, credential stuffing, atau aktivitas reconnaissance oleh penyerang yang mencoba menebak username dan password admin WordPress.
+
+===============================
+
+Mitigasi :<br>
+- Mengaktifkan pembatasan jumlah percobaan login untuk mencegah serangan brute force. 
+- Menerapkan autentikasi dua faktor (2FA) sebagai lapisan keamanan tambahan pada proses login. 
+-Melakukan pemantauan dan analisis log secara berkala untuk mengidentifikasi aktivitas login yang mencurigakan. 
+- Melakukan pemblokiran terhadap IP address yang terindikasi mencurigakan melalui EDL (sudah dilakukan). 
+- Mengubah URL login default WordPress untuk mengurangi risiko serangan otomatis terhadap halaman login.
+
+
+===============================
+
+Terimakasih,<br>
+SOC Neotech
