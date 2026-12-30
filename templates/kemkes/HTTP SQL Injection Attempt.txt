@@ -1,0 +1,54 @@
+Dear Team KEMKES,
+
+Berikut kami informasikan terdapat ticket yang sudah kami buat mohon untuk dilakukan pengecekan dan dilakukan tindakan terhadap mitigasi yang sudah kami sampaikan ditiket tersebut:
+
+===============================
+
+Sec. Event : {event_name}<br>
+Category : {severity}<br>
+Magnitude : {sev_magnitude}<br>
+Action : Closed<br>
+Waktu Deteksi : {tanggal} {waktu}<br>
+
+===============================
+
+Deskripsi Event :<br>
+Tim SOC mendeteksi adanya komunikasi anomali yang terjadi pada<br>
+
+Source IP :<br>
+{src_ip}	 
+
+Source Country :<br>
+{src_country} 
+
+Destination IP :<br>
+{dst_ip}
+
+Destination Port:<br>
+{dst_port} 
+
+Destination Country :<br>
+{dst_country}
+
+Query :<br>
+{query}
+
+URL/DNS :<br>
+{url}
+
+===============================
+
+event Ini mengeksploitasi kerentanan keamanan yang terjadi pada lapisan basis data suatu aplikasi. Kerentanan ini muncul ketika input pengguna tidak difilter dengan benar untuk karakter escape literal string yang tertanam dalam pernyataan SQL atau input pengguna tidak diketik dengan kuat sehingga dieksekusi secara tidak terduga. Faktanya, ini adalah contoh dari kelas kerentanan yang lebih umum yang dapat terjadi setiap kali satu bahasa pemrograman atau skrip tertanam di dalam bahasa lain.
+
+===============================
+
+Mitigasi :<br>
+- Melakukan pengecekan access log web server pada rentang waktu kejadian untuk melihat request lengkap dari source IP  (URL, parameter, status code, ukuran respons).
+- Melakukan pengecekan log error aplikasi/database pada waktu yang sama untuk melihat apakah terdapat SQL error.
+- Melakukan review penanganan input pada endpoint untuk memastikan parameter diproses dengan aman (parameterized query / validasi input).
+- Mempertimbangkan untuk mengubah action profil vulnerability pada firewall menjadi block/reset untuk kategori sql-injection, serta memblok sementara IP bila terindikasi aktivitas scanning lanjutan.
+
+===============================
+
+Terimakasih,<br>
+SOC Neotech
