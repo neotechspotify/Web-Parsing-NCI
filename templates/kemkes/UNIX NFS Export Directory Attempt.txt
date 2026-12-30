@@ -1,0 +1,53 @@
+Dear Team KEMKES,
+
+Berikut kami informasikan terdapat ticket yang sudah kami buat mohon untuk dilakukan pengecekan dan dilakukan tindakan terhadap mitigasi yang sudah kami sampaikan ditiket tersebut:
+
+===============================
+
+Sec. Event : {event_name}<br>
+Category : {severity}<br>
+Magnitude : {sev_magnitude}<br>
+Action : Closed<br>
+Waktu Deteksi : {tanggal} {waktu}<br>
+
+===============================
+
+Deskripsi Event :<br>
+Tim SOC mendeteksi adanya komunikasi anomali yang terjadi pada<br>
+
+Source IP :<br>
+{src_ip}	 
+
+Source Country :<br>
+{src_country} 
+
+Destination IP :<br>
+{dst_ip}
+
+Destination Port:<br>
+{dst_port} 
+
+Destination Country :<br>
+{dst_country}
+
+Query :<br>
+{query}
+
+URL/DNS :<br>
+{url}
+
+===============================
+
+Terdeteksi aktivitas permintaan daftar folder yang di-share melalui layanan NFS (MOUNT EXPORT) dari jaringan luar ke server internal. Aktivitas ini umumnya merupakan bagian dari tahap pengintaian (reconnaissance) untuk mengetahui folder apa saja yang di-share oleh server beserta pihak yang diizinkan mengaksesnya. Layanan NFS seharusnya hanya digunakan untuk komunikasi di jaringan internal. Bila layanan ini dapat diakses dari jaringan luar, terdapat risiko kebocoran informasi folder yang di-share, dan apabila konfigurasi share terlalu terbuka, folder tersebut dapat diakses oleh pihak yang tidak berwenang.
+
+===============================
+
+Mitigasi :<br>
+- Mohon konfirmasi apakah {src_ip} menjalankan layanan NFS dan apakah layanan tersebut memang perlu diakses dari internet.
+- Apabila tidak diperlukan, mohon akses dari internet ke layanan NFS ditutup (port 111, 2049, dan port mountd 50911), serta rule "ALLOW UNTRUST TO TRUST 202.70.136.35 IN" dibatasi hanya untuk port yang dibutuhkan.
+- Apabila NFS digunakan, mohon diperiksa konfigurasi /etc/exports agar direktori hanya dibagikan ke IP internal yang diizinkan.
+
+===============================
+
+Terimakasih,<br>
+SOC Neotech
